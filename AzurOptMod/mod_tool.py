@@ -1,0 +1,1827 @@
+import argparse
+from contextlib import contextmanager
+import ctypes
+import ctypes.wintypes as wt
+import datetime
+import hashlib
+import json
+import math
+import msvcrt
+import os
+import pathlib
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import time
+import winreg
+
+GAME_ROOT = pathlib.Path(__file__).resolve().parent.parent
+MOD_DIR = pathlib.Path(__file__).resolve().parent
+BACKUP_DIR = MOD_DIR / "backup"
+STATE_FILE = MOD_DIR / "state.json"
+LOCK_FILE = MOD_DIR / ".operation.lock"
+TXN_FILE = MOD_DIR / ".txn.json"
+TXN_ROLLBACK_DIR = MOD_DIR / ".txn_rollback"
+PLAYER_LOG = pathlib.Path.home() / "AppData/LocalLow/manjuu/AzurPromilia/Player.log"
+MIGRATED_CACHE_DIR = MOD_DIR / "ShaderCache_Manjuu"
+SHADER_CACHE_REL = pathlib.Path("AzurPromilia/ShaderProgramCodeCache")
+
+BOOT_CONFIG_REL = pathlib.Path("AzurPromilia_Data/boot.config")
+GGM_REL = pathlib.Path("AzurPromilia_Data/globalgamemanagers")
+
+FILE_ATTRIBUTE_READONLY = 0x1
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+IO_REPARSE_TAG_SYMLINK = 0xA000000C
+
+TH32CS_SNAPPROCESS = 0x00000002
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+# Exact QualitySettings object layout in AzurPromilia Unity 2022.3.62f3 globalgamemanagers:
+# QualitySettings ClassID 47 starts at file offset 941776 (size 432).
+# Quality[0] "Ultra"  payload starts at 941776 + 20  = 941796
+# Quality[1] "Medium" payload starts at 941776 + 220 = 941996
+QS_HEADER_OFF = 941776
+QS_OBJ_SIZE = 432
+QS_CLASS_ID = 47
+ULTRA_BASE = QS_HEADER_OFF + 20
+MEDIUM_BASE = QS_HEADER_OFF + 220
+
+# Field definitions: (name, relative_offset, struct_fmt, expected_ultra_orig, expected_medium_orig)
+QUALITY_FIELDS = [
+    ("anisotropicTextures",               68,  "<i", 1,      1),
+    ("lodBias",                           92,  "<f", 1.0,    1.0),
+    ("streamingMipmapsAddAllCameras",     102, "<B", 0,      1),
+    ("streamingMipmapsMemoryBudget",      104, "<f", 3500.0, 2048.0),
+    ("streamingMipmapsRenderersPerFrame", 108, "<i", 3000,   100),
+    ("streamingMipmapsMaxLevelReduction", 112, "<i", 1,      3),
+    ("streamingMipmapsMaxFileIORequests", 116, "<i", 400,    600),
+    ("asyncUploadTimeSlice",              124, "<i", 2,      2),
+    ("asyncUploadBufferSize",             128, "<i", 16,     16),
+    ("terrainQualityOverrides",           152, "<i", 0,      0),
+    ("terrainDetailDistance",             168, "<f", 80.0,   80.0),
+    ("terrainBillboardStart",             176, "<f", 50.0,   50.0),
+    ("terrainFadeLength",                 180, "<f", 5.0,    5.0),
+]
+
+# Note: d3d11-runtime-async-shader is intentionally kept at stock (0) because the engine's
+# 15-worker async PSO implementation has an upstream race on ShaderProgramCodeCache/*.spcb
+# that can trigger a NULL-pointer read crash at UnityPlayer.dll+0x6937e1 (0xC0000005).
+BASE_BOOT_DYNAMIC = {
+    "manjuu-enable-shader-variant-recording": "0",
+    "gc-max-time-slice": "2",
+    "memorysetup-bucket-allocator-block-count": "256",
+    "memorysetup-main-allocator-block-size": "67108864",
+    "memorysetup-thread-allocator-block-size": "67108864",
+    "memorysetup-cache-allocator-block-size": "67108864",
+    "memorysetup-gfx-main-allocator-block-size": "67108864",
+    "memorysetup-gfx-thread-allocator-block-size": "33554432",
+    "memorysetup-typetree-allocator-block-size": "8388608",
+    "memorysetup-temp-allocator-size-main": "16777216",
+    "memorysetup-job-temp-allocator-block-size": "16777216",
+    "memorysetup-job-temp-allocator-block-size-background": "8388608",
+    "memorysetup-temp-allocator-size-preload-manager": "4194304",
+}
+
+BASE_BOOT_MIMALLOC = {
+    **BASE_BOOT_DYNAMIC,
+    "memorysetup-main-allocator": "mimalloc",
+    "memorysetup-mimalloc-disable-bucket-allocator": "1",
+    "memorysetup-mimalloc-arena-eager-commit": "1",
+    "memorysetup-mimalloc-purge-delay": "2000",
+}
+
+PROFILES = {
+    "balanced": {
+        "description": "v3.1 均衡优化档（零闪退稳妥）：关闭有竞态 Bug 的 D3D11 异步编译，保留全分配器扩容 + 8 GiB 全相机流送 + 6 ms/64 MB 上传 + 地形覆写柔化",
+        "boot_config": BASE_BOOT_DYNAMIC,
+        "ultra": {
+            "anisotropicTextures": 2,
+            "lodBias": 1.15,
+            "streamingMipmapsAddAllCameras": 1,
+            "streamingMipmapsMemoryBudget": 8192.0,
+            "streamingMipmapsRenderersPerFrame": 512,
+            "streamingMipmapsMaxLevelReduction": 1,
+            "streamingMipmapsMaxFileIORequests": 1024,
+            "asyncUploadTimeSlice": 6,
+            "asyncUploadBufferSize": 64,
+            "terrainQualityOverrides": 255,
+            "terrainDetailDistance": 160.0,
+            "terrainBillboardStart": 150.0,
+            "terrainFadeLength": 25.0,
+        },
+        "medium": {
+            "anisotropicTextures": 2,
+            "lodBias": 1.0,
+            "streamingMipmapsAddAllCameras": 1,
+            "streamingMipmapsMemoryBudget": 6144.0,
+            "streamingMipmapsRenderersPerFrame": 384,
+            "streamingMipmapsMaxLevelReduction": 1,
+            "streamingMipmapsMaxFileIORequests": 1024,
+            "asyncUploadTimeSlice": 6,
+            "asyncUploadBufferSize": 64,
+            "terrainQualityOverrides": 255,
+            "terrainDetailDistance": 120.0,
+            "terrainBillboardStart": 100.0,
+            "terrainFadeLength": 20.0,
+        },
+    },
+    "mimalloc": {
+        "description": "v3.1 Mimalloc 极速档（零闪退推荐）：Microsoft 无锁 mimalloc + 全分配器扩容 + 8 GiB 全相机流送 + 6 ms/64 MB 上传（已关闭有竞态的 D3D11 异步编译）",
+        "boot_config": BASE_BOOT_MIMALLOC,
+        "ultra": {
+            "anisotropicTextures": 2,
+            "lodBias": 1.15,
+            "streamingMipmapsAddAllCameras": 1,
+            "streamingMipmapsMemoryBudget": 8192.0,
+            "streamingMipmapsRenderersPerFrame": 512,
+            "streamingMipmapsMaxLevelReduction": 1,
+            "streamingMipmapsMaxFileIORequests": 1024,
+            "asyncUploadTimeSlice": 6,
+            "asyncUploadBufferSize": 64,
+            "terrainQualityOverrides": 255,
+            "terrainDetailDistance": 160.0,
+            "terrainBillboardStart": 150.0,
+            "terrainFadeLength": 25.0,
+        },
+        "medium": {
+            "anisotropicTextures": 2,
+            "lodBias": 1.0,
+            "streamingMipmapsAddAllCameras": 1,
+            "streamingMipmapsMemoryBudget": 6144.0,
+            "streamingMipmapsRenderersPerFrame": 384,
+            "streamingMipmapsMaxLevelReduction": 1,
+            "streamingMipmapsMaxFileIORequests": 1024,
+            "asyncUploadTimeSlice": 6,
+            "asyncUploadBufferSize": 64,
+            "terrainQualityOverrides": 255,
+            "terrainDetailDistance": 120.0,
+            "terrainBillboardStart": 100.0,
+            "terrainFadeLength": 20.0,
+        },
+    },
+    "fps_max": {
+        "description": "v3.1 帧率优先档（零闪退）：保留 8 GiB 全相机流送 + 64 MB 上传 + 全分配器扩容，收紧远景地形以换取最高帧率（已关闭有竞态的 D3D11 异步编译）",
+        "boot_config": BASE_BOOT_DYNAMIC,
+        "ultra": {
+            "anisotropicTextures": 2,
+            "lodBias": 1.0,
+            "streamingMipmapsAddAllCameras": 1,
+            "streamingMipmapsMemoryBudget": 8192.0,
+            "streamingMipmapsRenderersPerFrame": 384,
+            "streamingMipmapsMaxLevelReduction": 1,
+            "streamingMipmapsMaxFileIORequests": 1024,
+            "asyncUploadTimeSlice": 6,
+            "asyncUploadBufferSize": 64,
+            "terrainQualityOverrides": 255,
+            "terrainDetailDistance": 100.0,
+            "terrainBillboardStart": 100.0,
+            "terrainFadeLength": 20.0,
+        },
+        "medium": {
+            "anisotropicTextures": 2,
+            "lodBias": 0.9,
+            "streamingMipmapsAddAllCameras": 1,
+            "streamingMipmapsMemoryBudget": 6144.0,
+            "streamingMipmapsRenderersPerFrame": 256,
+            "streamingMipmapsMaxLevelReduction": 1,
+            "streamingMipmapsMaxFileIORequests": 1024,
+            "asyncUploadTimeSlice": 6,
+            "asyncUploadBufferSize": 64,
+            "terrainQualityOverrides": 255,
+            "terrainDetailDistance": 90.0,
+            "terrainBillboardStart": 80.0,
+            "terrainFadeLength": 15.0,
+        },
+    },
+    "max_distance": {
+        "description": "v3.1 极致视距档（16 GB 显存，零闪退）：10 GiB 全相机流送 + 8 ms/128 MB 上传 + 全分配器扩容 + 地形覆写与 30m 过渡（已关闭有竞态的 D3D11 异步编译）",
+        "boot_config": BASE_BOOT_DYNAMIC,
+        "ultra": {
+            "anisotropicTextures": 2,
+            "lodBias": 1.5,
+            "streamingMipmapsAddAllCameras": 1,
+            "streamingMipmapsMemoryBudget": 10240.0,
+            "streamingMipmapsRenderersPerFrame": 768,
+            "streamingMipmapsMaxLevelReduction": 1,
+            "streamingMipmapsMaxFileIORequests": 1536,
+            "asyncUploadTimeSlice": 8,
+            "asyncUploadBufferSize": 128,
+            "terrainQualityOverrides": 255,
+            "terrainDetailDistance": 220.0,
+            "terrainBillboardStart": 250.0,
+            "terrainFadeLength": 30.0,
+        },
+        "medium": {
+            "anisotropicTextures": 2,
+            "lodBias": 1.25,
+            "streamingMipmapsAddAllCameras": 1,
+            "streamingMipmapsMemoryBudget": 6144.0,
+            "streamingMipmapsRenderersPerFrame": 512,
+            "streamingMipmapsMaxLevelReduction": 1,
+            "streamingMipmapsMaxFileIORequests": 1024,
+            "asyncUploadTimeSlice": 6,
+            "asyncUploadBufferSize": 64,
+            "terrainQualityOverrides": 255,
+            "terrainDetailDistance": 160.0,
+            "terrainBillboardStart": 150.0,
+            "terrainFadeLength": 25.0,
+        },
+    },
+}
+
+MOD_ONLY_BOOT_KEYS = {
+    "memorysetup-main-allocator",
+    "memorysetup-mimalloc-disable-bucket-allocator",
+    "memorysetup-mimalloc-arena-eager-commit",
+    "memorysetup-mimalloc-purge-delay",
+    "memorysetup-main-allocator-block-size",
+    "memorysetup-thread-allocator-block-size",
+    "memorysetup-cache-allocator-block-size",
+    "memorysetup-gfx-main-allocator-block-size",
+    "memorysetup-gfx-thread-allocator-block-size",
+    "memorysetup-typetree-allocator-block-size",
+    "memorysetup-temp-allocator-size-main",
+    "memorysetup-job-temp-allocator-block-size",
+    "memorysetup-job-temp-allocator-block-size-background",
+    "memorysetup-temp-allocator-size-preload-manager",
+}
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def set_file_readonly(path: pathlib.Path, readonly: bool) -> None:
+    if os.name != "nt":
+        os.chmod(path, 0o444 if readonly else 0o644)
+        return
+    k32 = ctypes.windll.kernel32
+    k32.GetFileAttributesW.argtypes = [wt.LPCWSTR]
+    k32.GetFileAttributesW.restype = wt.DWORD
+    k32.SetFileAttributesW.argtypes = [wt.LPCWSTR, wt.DWORD]
+    k32.SetFileAttributesW.restype = wt.BOOL
+    attrs = k32.GetFileAttributesW(str(path))
+    if attrs == 0xFFFFFFFF:
+        return
+    new_attrs = (attrs | FILE_ATTRIBUTE_READONLY) if readonly else (attrs & ~FILE_ATTRIBUTE_READONLY)
+    if new_attrs != attrs:
+        k32.SetFileAttributesW(str(path), new_attrs)
+
+
+def atomic_write_bytes(dst: pathlib.Path, data: bytes) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.parent / f".{dst.name}.azuropt.{os.getpid()}.{time.time_ns()}.tmp"
+    try:
+        with tmp.open("wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if dst.exists():
+            set_file_readonly(dst, False)
+        os.replace(tmp, dst)
+    except Exception:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def atomic_write_json(dst: pathlib.Path, obj: dict) -> None:
+    payload = (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    atomic_write_bytes(dst, payload)
+
+
+def safe_load_json(path: pathlib.Path) -> tuple[dict | None, str | None]:
+    if not path.exists():
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None, f"{path.name} 根节点不是 JSON 对象"
+        return data, None
+    except Exception as exc:
+        return None, f"{path.name} 解析失败: {exc}"
+
+
+@contextmanager
+def operation_lock():
+    MOD_DIR.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_RDWR)
+    locked = False
+    try:
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            locked = True
+        except OSError:
+            raise SystemExit("检测到另一个 AzurOptMod 操作正在运行，请等待其完成后再试。")
+        yield
+    finally:
+        if locked:
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def parse_boot_config_kv(raw_bytes: bytes) -> tuple[dict[str, str], list[str]]:
+    text = raw_bytes.decode("utf-8-sig", errors="replace")
+    kv: dict[str, str] = {}
+    duplicates: list[str] = []
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key = k.strip()
+        if key in kv:
+            duplicates.append(key)
+        kv[key] = v.strip()
+    return kv, duplicates
+
+
+def verify_stock_boot_config(raw_bytes: bytes) -> dict[str, str]:
+    try:
+        raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(f"boot.config 不是有效的 UTF-8 文本: {exc}")
+    kv, _ = parse_boot_config_kv(raw_bytes)
+    if "build-guid" not in kv:
+        raise RuntimeError("boot.config 缺少 build-guid 字段，文件结构异常。")
+    injected = sorted(k for k in MOD_ONLY_BOOT_KEYS if k in kv)
+    if injected:
+        raise RuntimeError(
+            f"当前 boot.config 已包含 Mod 注入项 ({', '.join(injected[:3])}...)，不能将其当作原版创建备份。"
+        )
+    if kv.get("d3d11-runtime-async-shader") == "1":
+        raise RuntimeError(
+            "当前 boot.config 中 d3d11-runtime-async-shader 已为 1（疑似已打过补丁），拒绝将其当作原版备份。"
+        )
+    return kv
+
+
+def parse_ggm_header(data: bytes) -> dict:
+    if len(data) < 64:
+        raise RuntimeError("globalgamemanagers 文件过短，无法解析 Unity SerializedFile 头。")
+    _meta0, _fsz0, m_version, _doff0 = struct.unpack_from(">IIII", data, 0)
+    if m_version != 22:
+        raise RuntimeError(f"globalgamemanagers 格式版本不受支持 (version={m_version}，预期 22)。")
+    endian = data[16]
+    if endian not in (0, 1):
+        raise RuntimeError(f"globalgamemanagers 字节序标志异常 (endian={endian})。")
+    _meta_sz, m_file_size, m_data_offset, _unk = struct.unpack_from(">IQQQ", data, 20)
+    if m_file_size != len(data):
+        raise RuntimeError(
+            f"globalgamemanagers 文件长度与文件头声明不一致 (实际={len(data)} B，头声明={m_file_size} B)，文件可能被截断或损坏。"
+        )
+    if m_data_offset >= m_file_size:
+        raise RuntimeError("globalgamemanagers 数据偏移超出文件范围。")
+    try:
+        ver_end = data.index(b"\x00", 48, min(len(data), 128))
+    except ValueError:
+        raise RuntimeError("globalgamemanagers 无法读取 Unity 版本字符串。")
+    unity_ver = data[48:ver_end].decode("ascii", errors="strict")
+    if not unity_ver.startswith("2022.3."):
+        raise RuntimeError(f"globalgamemanagers Unity 版本不匹配 ({unity_ver}，预期 2022.3.x)。")
+
+    bo = "<" if endian == 0 else ">"
+    pos = ver_end + 1 + 4
+    if pos >= len(data):
+        raise RuntimeError("globalgamemanagers 元数据截断。")
+    enable_type_tree = data[pos]
+    pos += 1
+    if enable_type_tree != 0:
+        raise RuntimeError("globalgamemanagers 包含意外的 TypeTree，暂不支持自动解析。")
+
+    type_count = struct.unpack_from(bo + "i", data, pos)[0]
+    pos += 4
+    if type_count <= 0 or type_count > 10000:
+        raise RuntimeError(f"globalgamemanagers 类型表数量异常 ({type_count})。")
+    types: list[int] = []
+    for _ in range(type_count):
+        cid = struct.unpack_from(bo + "i", data, pos)[0]
+        pos += 7
+        if cid == 114:
+            pos += 16
+        pos += 16
+        if pos > len(data):
+            raise RuntimeError("globalgamemanagers 类型表越界。")
+        types.append(cid)
+
+    obj_count = struct.unpack_from(bo + "i", data, pos)[0]
+    pos += 4
+    if obj_count <= 0 or obj_count > 100000:
+        raise RuntimeError(f"globalgamemanagers 对象表数量异常 ({obj_count})。")
+    qs_matches: list[tuple[int, int, int]] = []
+    for _ in range(obj_count):
+        pos = (pos + 3) & ~3
+        if pos + 24 > len(data):
+            raise RuntimeError("globalgamemanagers 对象表越界。")
+        path_id = struct.unpack_from(bo + "q", data, pos)[0]
+        byte_start = struct.unpack_from(bo + "Q", data, pos + 8)[0]
+        byte_size = struct.unpack_from(bo + "I", data, pos + 16)[0]
+        type_id = struct.unpack_from(bo + "i", data, pos + 20)[0]
+        pos += 24
+        if not (0 <= type_id < len(types)):
+            raise RuntimeError("globalgamemanagers 对象 type_id 越界。")
+        if types[type_id] == QS_CLASS_ID:
+            qs_matches.append((path_id, m_data_offset + byte_start, byte_size))
+
+    if len(qs_matches) != 1:
+        raise RuntimeError(f"globalgamemanagers 中 QualitySettings(ClassID 47) 数量异常 ({len(qs_matches)})。")
+    path_id, qs_off, qs_sz = qs_matches[0]
+    if qs_off != QS_HEADER_OFF or qs_sz != QS_OBJ_SIZE or qs_off + qs_sz > len(data):
+        raise RuntimeError(
+            f"QualitySettings 对象区间变化 (offset={qs_off}, size={qs_sz}；预期 offset={QS_HEADER_OFF}, size={QS_OBJ_SIZE})，客户端可能已更新，已中止写入。"
+        )
+    return {
+        "unity_version": unity_ver,
+        "file_size": m_file_size,
+        "qs_path_id": path_id,
+        "qs_offset": qs_off,
+        "qs_size": qs_sz,
+    }
+
+
+def verify_ggm_structure(data: bytes) -> dict:
+    hdr = parse_ggm_header(data)
+    cur_q, q_cnt = struct.unpack_from("<ii", data, QS_HEADER_OFF)
+    u_len = struct.unpack_from("<I", data, QS_HEADER_OFF + 8)[0]
+    if u_len > 64 or QS_HEADER_OFF + 12 + u_len > QS_HEADER_OFF + QS_OBJ_SIZE:
+        raise RuntimeError("QualitySettings Ultra 名称长度异常。")
+    u_name = data[QS_HEADER_OFF + 12 : QS_HEADER_OFF + 12 + u_len]
+    m_len = struct.unpack_from("<I", data, QS_HEADER_OFF + 208)[0]
+    if m_len > 64 or QS_HEADER_OFF + 212 + m_len > QS_HEADER_OFF + QS_OBJ_SIZE:
+        raise RuntimeError("QualitySettings Medium 名称长度异常。")
+    m_name = data[QS_HEADER_OFF + 212 : QS_HEADER_OFF + 212 + m_len]
+    if q_cnt != 2 or u_name != b"Ultra" or m_name != b"Medium":
+        raise RuntimeError(
+            f"QualitySettings 结构签名不匹配 (count={q_cnt}, names={u_name!r}/{m_name!r})，客户端可能已更新，已中止写入。"
+        )
+    return hdr
+
+
+def verify_original_values(data: bytes) -> dict:
+    hdr = verify_ggm_structure(data)
+    for name, rel_off, fmt, exp_u, exp_m in QUALITY_FIELDS:
+        exp_u_bytes = struct.pack(fmt, exp_u)
+        exp_m_bytes = struct.pack(fmt, exp_m)
+        fsize = len(exp_u_bytes)
+        got_u_bytes = data[ULTRA_BASE + rel_off : ULTRA_BASE + rel_off + fsize]
+        got_m_bytes = data[MEDIUM_BASE + rel_off : MEDIUM_BASE + rel_off + fsize]
+        if got_u_bytes != exp_u_bytes or got_m_bytes != exp_m_bytes:
+            val_u = struct.unpack_from(fmt, data, ULTRA_BASE + rel_off)[0]
+            val_m = struct.unpack_from(fmt, data, MEDIUM_BASE + rel_off)[0]
+            raise RuntimeError(
+                f"原版字段校验失败 {name}: Ultra={val_u} (预期 {exp_u}), Medium={val_m} (预期 {exp_m})。"
+            )
+    return hdr
+
+
+def load_and_verify_backup() -> tuple[dict, bytes, bytes] | None:
+    meta_path = BACKUP_DIR / "backup_meta.json"
+    boot_bak = BACKUP_DIR / "boot.config.orig"
+    ggm_bak = BACKUP_DIR / "globalgamemanagers.orig"
+
+    exists_map = {
+        "boot.config.orig": boot_bak.exists(),
+        "globalgamemanagers.orig": ggm_bak.exists(),
+        "backup_meta.json": meta_path.exists(),
+    }
+    if not any(exists_map.values()):
+        return None
+    if not all(exists_map.values()):
+        missing = [k for k, v in exists_map.items() if not v]
+        present = [k for k, v in exists_map.items() if v]
+        raise RuntimeError(
+            f"原版备份集残缺！缺失: {', '.join(missing)}；尚存: {', '.join(present)}。"
+            "为防止覆盖幸存的原版备份，已中止操作。请人工核对后手动修复或先验证游戏文件完整性。"
+        )
+
+    meta, err = safe_load_json(meta_path)
+    if err or meta is None:
+        raise RuntimeError(f"原版备份清单损坏: {err}")
+    for key in ("boot.config", "globalgamemanagers"):
+        if key not in meta or not isinstance(meta[key], dict) or "sha256" not in meta[key] or "size" not in meta[key]:
+            raise RuntimeError(f"原版备份清单缺少 {key} 的 sha256/size 字段。")
+
+    boot_bytes = boot_bak.read_bytes()
+    ggm_bytes = ggm_bak.read_bytes()
+    if len(boot_bytes) != meta["boot.config"]["size"] or sha256_bytes(boot_bytes) != meta["boot.config"]["sha256"]:
+        raise RuntimeError("原版备份 boot.config.orig 校验失败（大小或 SHA-256 与清单不符），已中止操作。")
+    if len(ggm_bytes) != meta["globalgamemanagers"]["size"] or sha256_bytes(ggm_bytes) != meta["globalgamemanagers"]["sha256"]:
+        raise RuntimeError("原版备份 globalgamemanagers.orig 校验失败（大小或 SHA-256 与清单不符），已中止操作。")
+    verify_original_values(ggm_bytes)
+    return meta, boot_bytes, ggm_bytes
+
+
+def create_backup_atomic(boot_src: pathlib.Path, ggm_src: pathlib.Path) -> tuple[dict, bytes, bytes]:
+    if not boot_src.exists() or not ggm_src.exists():
+        raise RuntimeError("游戏目标文件缺失，无法创建原版备份。")
+    boot_bytes = boot_src.read_bytes()
+    ggm_bytes = ggm_src.read_bytes()
+    boot_kv = verify_stock_boot_config(boot_bytes)
+    ggm_hdr = verify_original_values(ggm_bytes)
+
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    meta_path = BACKUP_DIR / "backup_meta.json"
+    boot_bak = BACKUP_DIR / "boot.config.orig"
+    ggm_bak = BACKUP_DIR / "globalgamemanagers.orig"
+
+    boot_sha = sha256_bytes(boot_bytes)
+    ggm_sha = sha256_bytes(ggm_bytes)
+    meta = {
+        "boot.config": {"sha256": boot_sha, "size": len(boot_bytes)},
+        "globalgamemanagers": {"sha256": ggm_sha, "size": len(ggm_bytes)},
+        "build_guid": boot_kv.get("build-guid", ""),
+        "unity_version": ggm_hdr["unity_version"],
+        "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
+    }
+    atomic_write_bytes(boot_bak, boot_bytes)
+    atomic_write_bytes(ggm_bak, ggm_bytes)
+    if sha256_file(boot_bak) != boot_sha or sha256_file(ggm_bak) != ggm_sha:
+        raise RuntimeError("写入原版备份后校验失败。")
+    set_file_readonly(boot_bak, True)
+    set_file_readonly(ggm_bak, True)
+    atomic_write_json(meta_path, meta)
+    print("[Backup] 已创建原版只读备份至:", BACKUP_DIR)
+    return meta, boot_bytes, ggm_bytes
+
+
+def archive_existing_backup(meta: dict) -> pathlib.Path:
+    guid = str(meta.get("build_guid") or "unknown")[:12]
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    arch = BACKUP_DIR / f"archive_{stamp}_{guid}"
+    arch.mkdir(parents=True, exist_ok=True)
+    for fn in ("boot.config.orig", "globalgamemanagers.orig", "backup_meta.json"):
+        src = BACKUP_DIR / fn
+        if src.exists():
+            set_file_readonly(src, False)
+            shutil.move(str(src), str(arch / fn))
+            if fn.endswith(".orig"):
+                set_file_readonly(arch / fn, True)
+    return arch
+
+
+def patch_boot_config_bytes(orig_bytes: bytes, overrides: dict[str, str]) -> bytes:
+    bom = b"\xef\xbb\xbf" if orig_bytes.startswith(b"\xef\xbb\xbf") else b""
+    text = orig_bytes[len(bom):].decode("utf-8")
+    newline = "\r\n" if "\r\n" in text else "\n"
+    raw_lines = text.splitlines(keepends=True)
+    had_trailing_nl = text.endswith(("\r\n", "\n", "\r"))
+
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw_line in raw_lines:
+        if raw_line.endswith("\r\n"):
+            body, eol = raw_line[:-2], "\r\n"
+        elif raw_line.endswith("\n"):
+            body, eol = raw_line[:-1], "\n"
+        elif raw_line.endswith("\r"):
+            body, eol = raw_line[:-1], "\r"
+        else:
+            body, eol = raw_line, ""
+
+        stripped = body.lstrip()
+        if stripped and not stripped.startswith("#") and "=" in body:
+            lhs, _rhs = body.split("=", 1)
+            key = lhs.strip()
+            if key in overrides:
+                if key in seen:
+                    continue
+                out.append(f"{lhs}={overrides[key]}{eol}")
+                seen.add(key)
+                continue
+        out.append(raw_line)
+
+    appended = [f"{key}={val}" for key, val in overrides.items() if key not in seen]
+    if appended:
+        if out and not out[-1].endswith(("\r\n", "\n", "\r")):
+            out[-1] = out[-1] + newline
+        for idx, entry in enumerate(appended):
+            if idx < len(appended) - 1 or had_trailing_nl:
+                out.append(entry + newline)
+            else:
+                out.append(entry)
+
+    return bom + "".join(out).encode("utf-8")
+
+
+def patch_boot_config(orig_text: str, overrides: dict) -> str:
+    return patch_boot_config_bytes(orig_text.encode("utf-8"), overrides).decode("utf-8")
+
+
+def patch_ggm(orig_bytes: bytes, ultra_cfg: dict, medium_cfg: dict) -> bytes:
+    verify_original_values(orig_bytes)
+    buf = bytearray(orig_bytes)
+    for name, rel_off, fmt, _, _ in QUALITY_FIELDS:
+        if name in ultra_cfg:
+            struct.pack_into(fmt, buf, ULTRA_BASE + rel_off, ultra_cfg[name])
+        if name in medium_cfg:
+            struct.pack_into(fmt, buf, MEDIUM_BASE + rel_off, medium_cfg[name])
+    if len(buf) != len(orig_bytes):
+        raise RuntimeError("globalgamemanagers 补丁后字节长度变化，已中止！")
+    return bytes(buf)
+
+
+def diff_within_qs_only(orig_ggm: bytes, live_ggm: bytes) -> bool:
+    if len(orig_ggm) != len(live_ggm):
+        return False
+    return (
+        orig_ggm[:QS_HEADER_OFF] == live_ggm[:QS_HEADER_OFF]
+        and orig_ggm[QS_HEADER_OFF + QS_OBJ_SIZE :] == live_ggm[QS_HEADER_OFF + QS_OBJ_SIZE :]
+    )
+
+
+def classify_live_files(
+    meta: dict,
+    orig_boot_bytes: bytes,
+    orig_ggm_bytes: bytes,
+    boot_dst: pathlib.Path,
+    ggm_dst: pathlib.Path,
+    state_data: dict | None,
+) -> dict:
+    orig_boot_sha = meta["boot.config"]["sha256"]
+    orig_ggm_sha = meta["globalgamemanagers"]["sha256"]
+    orig_boot_kv, _ = parse_boot_config_kv(orig_boot_bytes)
+    orig_guid = orig_boot_kv.get("build-guid", "")
+
+    if not boot_dst.exists() or not ggm_dst.exists():
+        return {
+            "overall": "missing",
+            "matched_profile": None,
+            "boot_status": "missing" if not boot_dst.exists() else "present",
+            "ggm_status": "missing" if not ggm_dst.exists() else "present",
+            "safe_to_overwrite": False,
+            "live_boot_sha": None,
+            "live_ggm_sha": None,
+            "orig_guid": orig_guid,
+            "live_guid": None,
+        }
+
+    live_boot_bytes = boot_dst.read_bytes()
+    live_ggm_bytes = ggm_dst.read_bytes()
+    live_boot_sha = sha256_bytes(live_boot_bytes)
+    live_ggm_sha = sha256_bytes(live_ggm_bytes)
+    live_boot_kv, _ = parse_boot_config_kv(live_boot_bytes)
+    live_guid = live_boot_kv.get("build-guid", "")
+
+    profile_boot_shas: dict[str, str] = {}
+    profile_ggm_shas: dict[str, str] = {}
+    for pname, prof in PROFILES.items():
+        profile_boot_shas[pname] = sha256_bytes(patch_boot_config_bytes(orig_boot_bytes, prof["boot_config"]))
+        profile_ggm_shas[pname] = sha256_bytes(patch_ggm(orig_ggm_bytes, prof["ultra"], prof["medium"]))
+
+    state_same_baseline = (
+        isinstance(state_data, dict)
+        and isinstance(state_data.get("orig_meta"), dict)
+        and state_data["orig_meta"].get("boot.config", {}).get("sha256") == orig_boot_sha
+        and state_data["orig_meta"].get("globalgamemanagers", {}).get("sha256") == orig_ggm_sha
+    )
+
+    boot_matches_profiles = [p for p, h in profile_boot_shas.items() if h == live_boot_sha]
+    ggm_matches_profiles = [p for p, h in profile_ggm_shas.items() if h == live_ggm_sha]
+
+    if live_boot_sha == orig_boot_sha:
+        boot_status = "stock"
+    elif boot_matches_profiles:
+        boot_status = "profile:" + "/".join(boot_matches_profiles)
+    elif state_same_baseline and state_data.get("boot_sha256") == live_boot_sha and live_guid == orig_guid:
+        boot_status = "legacy_mod"
+    else:
+        boot_status = "unknown"
+
+    if live_ggm_sha == orig_ggm_sha:
+        ggm_status = "stock"
+    elif ggm_matches_profiles:
+        ggm_status = "profile:" + "/".join(ggm_matches_profiles)
+    elif (
+        state_same_baseline
+        and state_data.get("ggm_sha256") == live_ggm_sha
+        and diff_within_qs_only(orig_ggm_bytes, live_ggm_bytes)
+    ):
+        ggm_status = "legacy_mod"
+    else:
+        ggm_status = "unknown"
+
+    exact_both_profiles = [p for p in PROFILES if p in boot_matches_profiles and p in ggm_matches_profiles]
+    if boot_status == "stock" and ggm_status == "stock":
+        overall = "stock"
+    elif exact_both_profiles:
+        overall = f"profile:{exact_both_profiles[0]}"
+    elif boot_status == "unknown" or ggm_status == "unknown":
+        overall = "unknown"
+    elif boot_status == "legacy_mod" or ggm_status == "legacy_mod":
+        overall = "legacy_mod"
+    else:
+        overall = "partial"
+
+    return {
+        "overall": overall,
+        "matched_profile": exact_both_profiles[0] if exact_both_profiles else None,
+        "boot_status": boot_status,
+        "ggm_status": ggm_status,
+        "safe_to_overwrite": boot_status != "unknown" and ggm_status != "unknown",
+        "live_boot_sha": live_boot_sha,
+        "live_ggm_sha": live_ggm_sha,
+        "orig_guid": orig_guid,
+        "live_guid": live_guid,
+    }
+
+
+def recover_unfinished_txn() -> None:
+    if not TXN_FILE.exists():
+        return
+    txn, err = safe_load_json(TXN_FILE)
+    if err or txn is None:
+        raise RuntimeError(
+            f"检测到未完成的事务记录 {TXN_FILE.name} 但无法解析 ({err})，请先人工核对游戏文件与备份。"
+        )
+    print("[Txn Recovery] 检测到上次操作异常中断，正在回滚至事务前状态...")
+    rb_boot = TXN_ROLLBACK_DIR / "boot.config.pre"
+    rb_ggm = TXN_ROLLBACK_DIR / "globalgamemanagers.pre"
+    boot_dst = GAME_ROOT / BOOT_CONFIG_REL
+    ggm_dst = GAME_ROOT / GGM_REL
+    if rb_boot.exists() and rb_ggm.exists():
+        pre_boot = rb_boot.read_bytes()
+        pre_ggm = rb_ggm.read_bytes()
+        if sha256_bytes(pre_boot) == txn.get("pre_boot_sha256") and sha256_bytes(pre_ggm) == txn.get("pre_ggm_sha256"):
+            atomic_write_bytes(boot_dst, pre_boot)
+            atomic_write_bytes(ggm_dst, pre_ggm)
+            print("[Txn Recovery] 已成功恢复至中断前的两个目标文件。")
+        else:
+            raise RuntimeError("事务回滚副本校验失败，无法自动恢复，请先使用官方启动器校验客户端。")
+    else:
+        raise RuntimeError("事务回滚目录不完整，请先使用官方启动器校验客户端。")
+    TXN_FILE.unlink(missing_ok=True)
+    shutil.rmtree(TXN_ROLLBACK_DIR, ignore_errors=True)
+
+
+def commit_two_files_transactional(
+    boot_dst: pathlib.Path,
+    new_boot_bytes: bytes,
+    ggm_dst: pathlib.Path,
+    new_ggm_bytes: bytes,
+    new_state: dict,
+) -> None:
+    pre_boot_bytes = boot_dst.read_bytes()
+    pre_ggm_bytes = ggm_dst.read_bytes()
+    new_boot_sha = sha256_bytes(new_boot_bytes)
+    new_ggm_sha = sha256_bytes(new_ggm_bytes)
+
+    TXN_ROLLBACK_DIR.mkdir(parents=True, exist_ok=True)
+    rb_boot = TXN_ROLLBACK_DIR / "boot.config.pre"
+    rb_ggm = TXN_ROLLBACK_DIR / "globalgamemanagers.pre"
+    atomic_write_bytes(rb_boot, pre_boot_bytes)
+    atomic_write_bytes(rb_ggm, pre_ggm_bytes)
+    atomic_write_json(
+        TXN_FILE,
+        {
+            "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "pre_boot_sha256": sha256_bytes(pre_boot_bytes),
+            "pre_ggm_sha256": sha256_bytes(pre_ggm_bytes),
+            "target_boot_sha256": new_boot_sha,
+            "target_ggm_sha256": new_ggm_sha,
+        },
+    )
+
+    boot_tmp = boot_dst.parent / f".{boot_dst.name}.azuropt.{os.getpid()}.tmp"
+    ggm_tmp = ggm_dst.parent / f".{ggm_dst.name}.azuropt.{os.getpid()}.tmp"
+    replaced_any = False
+    try:
+        for tmp_path, payload, exp_sha in (
+            (boot_tmp, new_boot_bytes, new_boot_sha),
+            (ggm_tmp, new_ggm_bytes, new_ggm_sha),
+        ):
+            with tmp_path.open("wb") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            if sha256_file(tmp_path) != exp_sha:
+                raise RuntimeError(f"暂存文件校验失败: {tmp_path.name}")
+
+        set_file_readonly(boot_dst, False)
+        os.replace(boot_tmp, boot_dst)
+        replaced_any = True
+        set_file_readonly(ggm_dst, False)
+        os.replace(ggm_tmp, ggm_dst)
+
+        if sha256_file(boot_dst) != new_boot_sha or sha256_file(ggm_dst) != new_ggm_sha:
+            raise RuntimeError("目标文件替换后 SHA-256 校验失败，触发回滚。")
+
+        atomic_write_json(STATE_FILE, new_state)
+    except Exception:
+        for p in (boot_tmp, ggm_tmp):
+            if p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        if replaced_any:
+            try:
+                atomic_write_bytes(boot_dst, pre_boot_bytes)
+                atomic_write_bytes(ggm_dst, pre_ggm_bytes)
+            except Exception as rb_exc:
+                raise RuntimeError(f"事务提交失败且回滚失败，请检查 .txn.json: {rb_exc}")
+        TXN_FILE.unlink(missing_ok=True)
+        shutil.rmtree(TXN_ROLLBACK_DIR, ignore_errors=True)
+        raise
+
+    TXN_FILE.unlink(missing_ok=True)
+    shutil.rmtree(TXN_ROLLBACK_DIR, ignore_errors=True)
+
+
+def cmd_apply(profile_name: str, refresh_backup: bool = False) -> None:
+    if profile_name not in PROFILES:
+        raise SystemExit(f"未知预设: {profile_name}，可选: {', '.join(PROFILES.keys())}")
+    prof = PROFILES[profile_name]
+    boot_dst = GAME_ROOT / BOOT_CONFIG_REL
+    ggm_dst = GAME_ROOT / GGM_REL
+
+    with operation_lock():
+        recover_unfinished_txn()
+        running = find_running_game_processes()
+        if running:
+            raise SystemExit(f"检测到游戏正在运行 ({running[0]})，请先退出游戏后再应用 Mod。")
+
+        backup_loaded = load_and_verify_backup()
+        state_data, _ = safe_load_json(STATE_FILE)
+        if backup_loaded is None:
+            meta, orig_boot_bytes, orig_ggm_bytes = create_backup_atomic(boot_dst, ggm_dst)
+        else:
+            meta, orig_boot_bytes, orig_ggm_bytes = backup_loaded
+            cls = classify_live_files(meta, orig_boot_bytes, orig_ggm_bytes, boot_dst, ggm_dst, state_data)
+            if not cls["safe_to_overwrite"]:
+                if refresh_backup:
+                    verify_stock_boot_config(boot_dst.read_bytes())
+                    verify_original_values(ggm_dst.read_bytes())
+                    arch = archive_existing_backup(meta)
+                    print(f"[Backup] 已将旧版本备份归档至: {arch}")
+                    meta, orig_boot_bytes, orig_ggm_bytes = create_backup_atomic(boot_dst, ggm_dst)
+                else:
+                    guid_note = (
+                        f"（build-guid 已变更: {cls['orig_guid']} -> {cls['live_guid']}）"
+                        if cls["live_guid"] and cls["live_guid"] != cls["orig_guid"]
+                        else ""
+                    )
+                    raise SystemExit(
+                        f"检测到现场游戏文件与当前原版备份基线不匹配{guid_note} "
+                        f"[boot={cls['boot_status']}, ggm={cls['ggm_status']}]。\n"
+                        "客户端可能已更新或被外部修改，为防止用旧备份覆盖新版客户端，已中止写入。\n"
+                        "若确认这是官方更新后的原版文件，请带 --refresh-backup 参数重新执行 apply 以归档旧备份并建立新基线。"
+                    )
+
+        new_boot_bytes = patch_boot_config_bytes(orig_boot_bytes, prof["boot_config"])
+        new_ggm_bytes = patch_ggm(orig_ggm_bytes, prof["ultra"], prof["medium"])
+        now_ts = time.time()
+        new_state = {
+            "installed": True,
+            "profile": profile_name,
+            "applied_at": datetime.datetime.fromtimestamp(now_ts).isoformat(timespec="seconds"),
+            "applied_at_ts": now_ts,
+            "boot_sha256": sha256_bytes(new_boot_bytes),
+            "ggm_sha256": sha256_bytes(new_ggm_bytes),
+            "orig_meta": meta,
+        }
+        commit_two_files_transactional(boot_dst, new_boot_bytes, ggm_dst, new_ggm_bytes, new_state)
+        print(f"[Apply] 已成功应用预设: {profile_name}")
+        print(f"        说明: {prof['description']}")
+    cmd_status()
+
+
+def cmd_restore(force: bool = False) -> None:
+    boot_dst = GAME_ROOT / BOOT_CONFIG_REL
+    ggm_dst = GAME_ROOT / GGM_REL
+    with operation_lock():
+        recover_unfinished_txn()
+        running = find_running_game_processes()
+        if running:
+            raise SystemExit(f"检测到游戏正在运行 ({running[0]})，请先退出游戏后再还原原版。")
+
+        backup_loaded = load_and_verify_backup()
+        if backup_loaded is None:
+            raise SystemExit("未找到原版备份目录，无法还原。")
+        meta, orig_boot_bytes, orig_ggm_bytes = backup_loaded
+        state_data, _ = safe_load_json(STATE_FILE)
+        cls = classify_live_files(meta, orig_boot_bytes, orig_ggm_bytes, boot_dst, ggm_dst, state_data)
+
+        now_ts = time.time()
+        restored_state = {
+            "installed": False,
+            "profile": None,
+            "restored_at": datetime.datetime.fromtimestamp(now_ts).isoformat(timespec="seconds"),
+            "restored_at_ts": now_ts,
+            "orig_meta": meta,
+        }
+        if cls["overall"] == "stock":
+            atomic_write_json(STATE_FILE, restored_state)
+            print("[Restore] 现场文件当前已是原版（SHA-256 一致），已同步更新状态记录。")
+            return
+
+        if not cls["safe_to_overwrite"] and not force:
+            guid_note = (
+                f"（build-guid 已变更: {cls['orig_guid']} -> {cls['live_guid']}）"
+                if cls["live_guid"] and cls["live_guid"] != cls["orig_guid"]
+                else ""
+            )
+            raise SystemExit(
+                f"检测到现场游戏文件并非本工具从当前备份生成{guid_note} "
+                f"[boot={cls['boot_status']}, ggm={cls['ggm_status']}]。\n"
+                "客户端可能已更新，为防止旧备份覆盖新版客户端，已中止还原。\n"
+                "如确认要强行用旧备份覆盖现场文件，请手动附加 --force 参数执行。"
+            )
+
+        commit_two_files_transactional(boot_dst, orig_boot_bytes, ggm_dst, orig_ggm_bytes, restored_state)
+        print("[Restore] 已按 SHA-256 事务性无损还原原版 boot.config 与 globalgamemanagers。")
+
+
+def cmd_status() -> None:
+    boot_dst = GAME_ROOT / BOOT_CONFIG_REL
+    ggm_dst = GAME_ROOT / GGM_REL
+
+    state, state_err = safe_load_json(STATE_FILE)
+    backup_note = "尚未创建"
+    orig_boot_bytes: bytes | None = None
+    live_summary = "无法判定（无原版备份）"
+    cls: dict | None = None
+    try:
+        backup_loaded = load_and_verify_backup()
+        if backup_loaded is not None:
+            meta, orig_boot_bytes, orig_ggm_bytes = backup_loaded
+            guid_disp = meta.get("build_guid") or parse_boot_config_kv(orig_boot_bytes)[0].get("build-guid", "?")
+            backup_note = f"完整且校验通过 (build-guid={guid_disp})"
+            cls = classify_live_files(meta, orig_boot_bytes, orig_ggm_bytes, boot_dst, ggm_dst, state)
+            ov = cls["overall"]
+            if ov == "stock":
+                live_summary = "原版 / 未启用（两份文件均与原版备份 SHA-256 一致）"
+            elif ov.startswith("profile:"):
+                live_summary = f"已验证启用 ({ov.split(':', 1)[1]})"
+            elif ov == "legacy_mod":
+                live_summary = "已启用（旧版 Mod 输出，与原版备份同基线）"
+            elif ov == "partial":
+                live_summary = f"部分覆盖 / 状态不一致 [boot={cls['boot_status']}, ggm={cls['ggm_status']}]"
+            else:
+                live_summary = f"未知版本 / 外部已修改 [boot={cls['boot_status']}, ggm={cls['ggm_status']}]"
+    except Exception as exc:
+        backup_note = f"异常: {exc}"
+        live_summary = "原版备份校验异常"
+
+    print("\n=== AzurOptMod 当前状态 ===")
+    print(f"  磁盘实测状态 : {live_summary}")
+    if state_err:
+        print(f"  历史安装记录 : 状态文件异常 ({state_err})")
+    elif state:
+        rec = f"已启用 ({state.get('profile')})" if state.get("installed") else "原版 / 未启用"
+        ts = state.get("applied_at") or state.get("restored_at") or ""
+        suffix = f" @ {ts}" if ts else ""
+        print(f"  历史安装记录 : {rec}{suffix}")
+        if cls and state.get("installed") and cls["overall"] == "stock":
+            print("  [提示] 历史记录为已启用，但磁盘文件已回到原版（可能被官方启动器校验还原）。")
+    else:
+        print("  历史安装记录 : 无")
+    print(f"  原版备份状态 : {backup_note}")
+    if TXN_FILE.exists():
+        print("  [警告] 存在未完成的事务记录 .txn.json，下次 apply/restore 将自动尝试恢复。")
+
+    print("\n[1] boot.config 关键项:")
+    cur_boot, _ = parse_boot_config_kv(boot_dst.read_bytes()) if boot_dst.exists() else ({}, [])
+    orig_boot, _ = parse_boot_config_kv(orig_boot_bytes) if orig_boot_bytes is not None else ({}, [])
+    watch_keys = [
+        "d3d11-runtime-async-shader",
+        "d3d11-runtime-async-shader-wait-budget-ms",
+        "d3d11-runtime-async-shader-sync-prefixes",
+        "manjuu-enable-shader-variant-recording",
+        "gc-max-time-slice",
+        "memorysetup-main-allocator",
+        "memorysetup-mimalloc-disable-bucket-allocator",
+        "memorysetup-mimalloc-arena-eager-commit",
+        "memorysetup-mimalloc-purge-delay",
+        "memorysetup-bucket-allocator-block-count",
+        "memorysetup-main-allocator-block-size",
+        "memorysetup-thread-allocator-block-size",
+        "memorysetup-cache-allocator-block-size",
+        "memorysetup-gfx-main-allocator-block-size",
+        "memorysetup-gfx-thread-allocator-block-size",
+        "memorysetup-typetree-allocator-block-size",
+        "memorysetup-temp-allocator-size-main",
+        "memorysetup-job-temp-allocator-block-size",
+        "memorysetup-job-temp-allocator-block-size-background",
+        "memorysetup-temp-allocator-size-preload-manager",
+    ]
+    for k in watch_keys:
+        ov = orig_boot.get(k, "<未设置>")
+        cv = cur_boot.get(k, "<未设置>")
+        if ov == "<未设置>" and cv == "<未设置>":
+            continue
+        mark = " *" if ov != cv else ""
+        if k == "d3d11-runtime-async-shader-sync-prefixes":
+            ov_d = f"{len([x for x in ov.split(',') if x])} prefixes" if ov != "<未设置>" else ov
+            cv_d = f"{len([x for x in cv.split(',') if x])} prefixes" if cv != "<未设置>" else cv
+            print(f"  {k:46s}: {ov_d:>10s} -> {cv_d:>10s}{mark}")
+            continue
+        print(f"  {k:46s}: {ov:>10s} -> {cv:>10s}{mark}")
+
+    print("\n[2] globalgamemanagers -> QualitySettings (Ultra / Medium):")
+    if not ggm_dst.exists():
+        print("  [缺失] globalgamemanagers 不存在")
+        return
+    ggm_bytes = ggm_dst.read_bytes()
+    try:
+        verify_ggm_structure(ggm_bytes)
+    except Exception as exc:
+        print(f"  [异常] 无法解析 QualitySettings: {exc}")
+        return
+    for name, rel_off, fmt, exp_u, exp_m in QUALITY_FIELDS:
+        vu = struct.unpack_from(fmt, ggm_bytes, ULTRA_BASE + rel_off)[0]
+        vm = struct.unpack_from(fmt, ggm_bytes, MEDIUM_BASE + rel_off)[0]
+        vu_s = f"{vu:.2f}" if (fmt == "<f" and not math.isnan(vu)) else str(vu)
+        vm_s = f"{vm:.2f}" if (fmt == "<f" and not math.isnan(vm)) else str(vm)
+        u_changed = struct.pack(fmt, exp_u) != ggm_bytes[ULTRA_BASE + rel_off : ULTRA_BASE + rel_off + struct.calcsize(fmt)]
+        m_changed = struct.pack(fmt, exp_m) != ggm_bytes[MEDIUM_BASE + rel_off : MEDIUM_BASE + rel_off + struct.calcsize(fmt)]
+        mark = " *" if (u_changed or m_changed) else ""
+        print(f"  {name:36s}: Ultra {exp_u!s:>7s} -> {vu_s:>7s} | Medium {exp_m!s:>7s} -> {vm_s:>7s}{mark}")
+
+
+def parse_allocator_sections(lines: list[str]) -> tuple[dict[str, list[str]], list[tuple[str, list[str]]]]:
+    sections: dict[str, list[str]] = {}
+    buckets: list[tuple[str, list[str]]] = []
+    cur_parent: str | None = None
+    cur_section: str | None = None
+    cur_bucket_lines: list[str] | None = None
+
+    header_re = re.compile(r"^(\s*)\[(ALLOC_[^\]]+)\](.*)$")
+    for line in lines:
+        m = header_re.match(line)
+        if m:
+            indent = len(m.group(1))
+            name = m.group(2).strip()
+            if indent == 0:
+                cur_parent = name
+                cur_section = name
+                cur_bucket_lines = None
+                sections.setdefault(name, [])
+            else:
+                if name == "ALLOC_BUCKET":
+                    cur_bucket_lines = []
+                    buckets.append((cur_parent or "UNKNOWN", cur_bucket_lines))
+                    cur_section = None
+                else:
+                    cur_bucket_lines = None
+                    cur_section = name
+                    sections.setdefault(name, [])
+            continue
+
+        if cur_bucket_lines is not None:
+            if line.strip() == "" and len(cur_bucket_lines) > 0:
+                cur_bucket_lines = None
+            else:
+                cur_bucket_lines.append(line)
+        elif cur_section is not None:
+            sections[cur_section].append(line)
+
+    return sections, buckets
+
+
+def cmd_verify(log_path: pathlib.Path | None = None) -> int:
+    target_log = log_path if log_path is not None else PLAYER_LOG
+    if not target_log.exists():
+        print(f"[Verify] 未找到日志文件: {target_log}")
+        return 2
+    try:
+        stat_res = target_log.stat()
+        text = target_log.read_text(encoding="utf-8", errors="ignore")
+    except PermissionError:
+        print(f"[Verify] 无法读取日志文件（可能正被游戏独占锁定）: {target_log}")
+        return 2
+    except OSError as exc:
+        print(f"[Verify] 读取日志文件失败: {exc}")
+        return 2
+
+    log_mtime_str = datetime.datetime.fromtimestamp(stat_res.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+    print(f"=== Player.log 生效核验 ({stat_res.st_size} B, 更新时间: {log_mtime_str}) ===")
+    print(f"  日志路径: {target_log}")
+
+    if stat_res.st_size == 0 or not text.strip():
+        print("[Verify Verdict] EMPTY: 日志为空（可能刚启动或被截断）。")
+        return 2
+
+    lines = text.splitlines()
+    async_pso_line = None
+    async_shader_line = None
+    allocator_line = None
+    for l in lines:
+        if async_pso_line is None and "D3D11 Shader Runtime Async PSO:" in l:
+            async_pso_line = l.strip()
+        elif async_shader_line is None and "D3D11 Runtime Async Shader:" in l:
+            async_shader_line = l.strip()
+        elif allocator_line is None and "Player Main Allocator:" in l:
+            allocator_line = l.strip()
+        if async_pso_line and async_shader_line and allocator_line:
+            break
+
+    for line in (async_pso_line, allocator_line, async_shader_line):
+        if line:
+            print(" ", line)
+
+    if not async_pso_line and not allocator_line:
+        print("[Verify Verdict] INCOMPLETE: 未找到引擎启动参数记录（日志文件可能不完整或非标准 Player.log）。")
+        return 2
+
+    loads = [l.strip() for l in lines if "总计加载时长" in l]
+    if loads:
+        print("\n[场景加载耗时]")
+        for l in loads:
+            print(" ", l)
+
+    unloads = [float(x) for x in re.findall(r"Total:\s+(\d+(?:\.\d+)?)\s+ms\s+\(FindLiveObjects:", text)]
+    if unloads:
+        print(f"\n[UnloadUnusedAssets] count={len(unloads)}, avg={sum(unloads)/len(unloads):.1f} ms, max={max(unloads):.1f} ms")
+
+    sections, buckets = parse_allocator_sections(lines)
+    if buckets:
+        seen_sigs: dict[tuple[str, int], list[str]] = {}
+        for parent, blines in buckets:
+            body = "\n".join(blines)
+            m_blk = re.search(r"Used Block count\s+(\d+)", body)
+            used_blk = m_blk.group(1) if m_blk else "?"
+            fails = sum(int(x) for x in re.findall(r"Failed count:\s+(\d+)", body))
+            seen_sigs.setdefault((used_blk, fails), []).append(parent)
+        for (used_blk, fails), parents in seen_sigs.items():
+            print(
+                f"\n[ALLOC_BUCKET] Used Block count={used_blk}, Total Failed Allocations={fails:,}"
+                f" (共享自: {', '.join(parents)})"
+            )
+    elif not sections:
+        print("\n[ALLOC_BUCKET] 未找到退出内存统计（游戏可能仍在运行或异常中断）。")
+    else:
+        print("\n[ALLOC_BUCKET] 未出现。")
+
+    for sec_prefix in ("ALLOC_DEFAULT_MAIN", "ALLOC_CACHEOBJECTS_MAIN", "ALLOC_GFX_MAIN", "ALLOC_TEMP_JOB_ASYNC"):
+        matched_key = next((k for k in sections if k.startswith(sec_prefix)), None)
+        if matched_key is None:
+            continue
+        print(f"\n[{matched_key}]")
+        for c in sections[matched_key]:
+            cs = c.strip()
+            if any(
+                w in cs
+                for w in (
+                    "Requested Block Size",
+                    "Initial Block Size",
+                    "Peak Block count",
+                    "Peak Allocated",
+                    "Peak Large",
+                    "Overflow Count",
+                    "Mimalloc statistics",
+                    "heap waits",
+                    "peak rss",
+                )
+            ):
+                print(" ", cs)
+
+    expected_profile: str | None = None
+    live_overall = "unknown"
+    state_data, _ = safe_load_json(STATE_FILE)
+    try:
+        backup_loaded = load_and_verify_backup()
+        if backup_loaded is not None:
+            meta, orig_boot_bytes, orig_ggm_bytes = backup_loaded
+            cls = classify_live_files(
+                meta, orig_boot_bytes, orig_ggm_bytes, GAME_ROOT / BOOT_CONFIG_REL, GAME_ROOT / GGM_REL, state_data
+            )
+            live_overall = cls["overall"]
+            expected_profile = cls["matched_profile"]
+    except Exception:
+        pass
+
+    ref_ts = None
+    if isinstance(state_data, dict):
+        ref_ts = state_data.get("applied_at_ts") if expected_profile else state_data.get("restored_at_ts")
+    if ref_ts is None and STATE_FILE.exists() and expected_profile is not None:
+        ref_ts = STATE_FILE.stat().st_mtime
+
+    if ref_ts is not None and stat_res.st_mtime + 1.0 < ref_ts:
+        ref_str = datetime.datetime.fromtimestamp(ref_ts).strftime("%Y-%m-%d %H:%M:%S")
+        print(
+            f"\n[Verify Verdict] STALE: 日志时间 ({log_mtime_str}) 早于最近一次配置变更 ({ref_str})。\n"
+            "  提示：请用常规方式（勿用 -nolog）启动并退出游戏一次后再运行 verify。"
+        )
+        return 2
+
+    m_pso = re.search(
+        r"D3D11 Shader Runtime Async PSO:\s*(enabled|disabled).*?Wait Budget:\s*([0-9.]+)\s*ms",
+        async_pso_line or "",
+    )
+    obs_pso = m_pso.group(1) if m_pso else None
+    obs_budget = float(m_pso.group(2)) if m_pso else None
+    m_alloc = re.search(r"Player Main Allocator:\s*(\S+)", allocator_line or "")
+    obs_alloc = m_alloc.group(1) if m_alloc else None
+    m_pref = re.search(r"Sync Prefixes:\s*(\d+)", async_shader_line or "")
+    obs_prefixes = int(m_pref.group(1)) if m_pref else None
+
+    mismatches: list[str] = []
+    if expected_profile is not None:
+        prof_boot = PROFILES[expected_profile]["boot_config"]
+        exp_pso = "enabled" if prof_boot.get("d3d11-runtime-async-shader") == "1" else "disabled"
+        exp_alloc = prof_boot.get("memorysetup-main-allocator", "dynamic")
+        exp_budget = float(prof_boot.get("d3d11-runtime-async-shader-wait-budget-ms", "5.0"))
+        exp_pref = len([x for x in prof_boot.get("d3d11-runtime-async-shader-sync-prefixes", "").split(",") if x])
+        if obs_pso != exp_pso:
+            mismatches.append(f"Async PSO 实测={obs_pso}，预期={exp_pso}")
+        if obs_alloc != exp_alloc:
+            mismatches.append(f"Main Allocator 实测={obs_alloc}，预期={exp_alloc}")
+        if exp_pso == "enabled" and obs_prefixes is not None and obs_prefixes != exp_pref:
+            mismatches.append(f"Sync Prefixes 实测={obs_prefixes}，预期={exp_pref}")
+        if obs_budget is not None and abs(obs_budget - exp_budget) > 0.05:
+            mismatches.append(f"Wait Budget 实测={obs_budget} ms，预期={exp_budget:.1f} ms")
+        if sections and "ALLOC_CACHEOBJECTS_MAIN" in sections:
+            co_text = "\n".join(sections["ALLOC_CACHEOBJECTS_MAIN"])
+            if "Requested Block Size 64.0 MB" not in co_text:
+                mismatches.append("ALLOC_CACHEOBJECTS_MAIN 未见 64.0 MB 扩容块大小")
+    elif live_overall == "stock":
+        if obs_pso != "disabled":
+            mismatches.append(f"当前磁盘为原版，但日志显示 Async PSO={obs_pso}")
+        if obs_alloc != "dynamic":
+            mismatches.append(f"当前磁盘为原版，但日志显示 Allocator={obs_alloc}")
+
+    if mismatches:
+        print("\n[Verify Verdict] MISMATCH: 日志中的引擎配置与当前磁盘状态不符：")
+        for item in mismatches:
+            print("  -", item)
+        return 1
+
+    shutdown_note = "" if sections else "（注意：尚未记录退出内存汇总，游戏可能仍在运行）"
+    print(f"\n[Verify Verdict] MATCH: 日志引擎参数与当前磁盘状态 ({live_overall}) 一致。{shutdown_note}")
+    return 0
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wt.DWORD),
+        ("cntUsage", wt.DWORD),
+        ("th32ProcessID", wt.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wt.DWORD),
+        ("cntThreads", wt.DWORD),
+        ("th32ParentProcessID", wt.DWORD),
+        ("pcPriClassBase", wt.LONG),
+        ("dwFlags", wt.DWORD),
+        ("szExeFile", wt.WCHAR * 260),
+    ]
+
+
+def _query_process_image(pid: int) -> str | None:
+    k32 = ctypes.windll.kernel32
+    k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    k32.OpenProcess.restype = wt.HANDLE
+    k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+    k32.QueryFullProcessImageNameW.restype = wt.BOOL
+    k32.CloseHandle.argtypes = [wt.HANDLE]
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return None
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        sz = wt.DWORD(len(buf))
+        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+            return buf.value
+        return None
+    finally:
+        k32.CloseHandle(h)
+
+
+def find_running_game_processes(target_exe: str = "azurpromilia.exe") -> list[str]:
+    k32 = ctypes.windll.kernel32
+    k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    k32.Process32FirstW.restype = wt.BOOL
+    k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    k32.Process32NextW.restype = wt.BOOL
+    k32.CloseHandle.argtypes = [wt.HANDLE]
+
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap == INVALID_HANDLE_VALUE or not snap:
+        raise RuntimeError("系统进程枚举失败（CreateToolhelp32Snapshot 返回无效句柄），为保证安全已中止操作。")
+    matches: list[str] = []
+    try:
+        pe = _PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(pe)
+        if not k32.Process32FirstW(snap, ctypes.byref(pe)):
+            raise RuntimeError("系统进程枚举失败（Process32FirstW 失败），为保证安全已中止操作。")
+        while True:
+            if pe.szExeFile.lower() == target_exe.lower():
+                img = _query_process_image(pe.th32ProcessID)
+                matches.append(f"PID={pe.th32ProcessID} {img or pe.szExeFile}")
+            if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                break
+    finally:
+        k32.CloseHandle(snap)
+    return matches
+
+
+def is_game_running() -> bool:
+    return bool(find_running_game_processes())
+
+
+def resolve_temp_manjuu_dir(temp_root_override: str | None = None) -> tuple[pathlib.Path, str]:
+    if temp_root_override:
+        return pathlib.Path(temp_root_override).expanduser().resolve() / "manjuu", "命令行 --temp-root"
+
+    env_temp = os.environ.get("TEMP") or os.environ.get("TMP")
+    is_appcontainer = bool(
+        env_temp and ("\\AppData\\Local\\Packages\\" in env_temp and "\\AC\\Temp" in env_temp)
+    )
+    if env_temp and not is_appcontainer:
+        return pathlib.Path(env_temp) / "manjuu", "环境变量 %TEMP%"
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            raw_val, _typ = winreg.QueryValueEx(key, "TEMP")
+            expanded = os.path.expandvars(str(raw_val))
+            if expanded:
+                return pathlib.Path(expanded) / "manjuu", "用户注册表 HKCU\\Environment\\TEMP"
+    except OSError:
+        pass
+
+    return pathlib.Path.home() / "AppData/Local/Temp/manjuu", "默认用户临时目录"
+
+
+def normalize_win_link_target(raw_target: str) -> str:
+    t = raw_target
+    if t.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + t[8:]
+    if t.startswith("\\??\\UNC\\"):
+        return "\\\\" + t[8:]
+    if t.startswith("\\\\?\\"):
+        return t[4:]
+    if t.startswith("\\??\\"):
+        return t[4:]
+    return t
+
+
+def get_reparse_info(path: pathlib.Path) -> dict:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return {"exists": False, "is_reparse": False, "is_junction": False, "is_dir": False, "target": None, "tag": 0}
+    attrs = getattr(st, "st_file_attributes", 0)
+    is_reparse = bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT)
+    tag = getattr(st, "st_reparse_tag", 0) if is_reparse else 0
+    is_dir = stat.S_ISDIR(st.st_mode)
+    is_junc = is_reparse and tag == IO_REPARSE_TAG_MOUNT_POINT
+    target = None
+    if is_reparse:
+        try:
+            target = normalize_win_link_target(os.readlink(path))
+        except OSError:
+            target = "<无法读取目标>"
+    return {
+        "exists": True,
+        "is_reparse": is_reparse,
+        "is_junction": is_junc,
+        "is_dir": is_dir,
+        "target": target,
+        "tag": tag,
+    }
+
+
+def is_our_managed_junction(manjuu_dir: pathlib.Path, target_dir: pathlib.Path) -> bool:
+    info = get_reparse_info(manjuu_dir)
+    if not info["is_junction"] or not info["target"] or info["target"].startswith("<"):
+        return False
+    try:
+        cur_norm = os.path.normcase(os.path.abspath(info["target"]))
+        exp_norm = os.path.normcase(os.path.abspath(str(target_dir)))
+        if cur_norm != exp_norm:
+            return False
+        if target_dir.exists() and manjuu_dir.exists():
+            return os.path.samefile(manjuu_dir, target_dir)
+        return True
+    except OSError:
+        return False
+
+
+def assert_no_reparse_in_chain(base: pathlib.Path, rel_subpath: pathlib.Path | None = None) -> None:
+    check_paths = [base]
+    if rel_subpath is not None:
+        cur = base
+        for part in rel_subpath.parts:
+            cur = cur / part
+            check_paths.append(cur)
+    for p in check_paths:
+        info = get_reparse_info(p)
+        if info["is_reparse"]:
+            raise RuntimeError(f"安全检查中止：路径 {p} 为重解析点/联接 (-> {info['target']})，拒绝穿越操作。")
+
+
+def walk_safe_tree(root: pathlib.Path) -> tuple[list[pathlib.Path], list[tuple[pathlib.Path, int]], list[pathlib.Path]]:
+    dirs: list[pathlib.Path] = []
+    files: list[tuple[pathlib.Path, int]] = []
+    reparse_hits: list[pathlib.Path] = []
+    root_resolved = root.resolve()
+
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    ep = pathlib.Path(entry.path)
+                    try:
+                        st = os.lstat(ep)
+                    except OSError:
+                        continue
+                    if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+                        reparse_hits.append(ep)
+                        continue
+                    try:
+                        ep.resolve().relative_to(root_resolved)
+                    except ValueError:
+                        reparse_hits.append(ep)
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        dirs.append(ep)
+                        stack.append(ep)
+                    elif stat.S_ISREG(st.st_mode):
+                        files.append((ep, st.st_size))
+        except FileNotFoundError:
+            continue
+    return dirs, files, reparse_hits
+
+
+def safe_scan_spcb(manjuu_root: pathlib.Path) -> tuple[int, int, list[pathlib.Path]]:
+    cache_dir = manjuu_root / SHADER_CACHE_REL
+    if not get_reparse_info(cache_dir)["exists"]:
+        return 0, 0, []
+    assert_no_reparse_in_chain(manjuu_root, SHADER_CACHE_REL)
+    _dirs, files, reparse_hits = walk_safe_tree(cache_dir)
+    spcb = [(p, sz) for p, sz in files if p.suffix.lower() == ".spcb"]
+    return len(spcb), sum(sz for _, sz in spcb), reparse_hits
+
+
+def safe_clean_spcb_under(manjuu_root: pathlib.Path) -> tuple[int, int]:
+    cache_dir = manjuu_root / SHADER_CACHE_REL
+    info = get_reparse_info(cache_dir)
+    if not info["exists"]:
+        return 0, 0
+    if info["is_reparse"] or not info["is_dir"]:
+        raise RuntimeError(f"安全检查中止：{cache_dir} 不是常规目录（reparse={info['is_reparse']}）。")
+    assert_no_reparse_in_chain(manjuu_root, SHADER_CACHE_REL)
+    _dirs, files, reparse_hits = walk_safe_tree(cache_dir)
+    if reparse_hits:
+        print(f"[Cache Clean] 已安全跳过 {len(reparse_hits)} 个重解析点/联接子项。")
+    removed, freed = 0, 0
+    for p, sz in files:
+        if p.suffix.lower() != ".spcb":
+            continue
+        st = os.lstat(p)
+        if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+            continue
+        p.unlink()
+        removed += 1
+        freed += sz
+    return removed, freed
+
+
+def create_ntfs_junction(link_path: pathlib.Path, target_path: pathlib.Path) -> None:
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["AZUROPT_JUNC_PARENT"] = str(link_path.parent)
+    env["AZUROPT_JUNC_NAME"] = link_path.name
+    env["AZUROPT_JUNC_TARGET"] = str(target_path)
+    ps_script = (
+        "New-Item -ItemType Junction "
+        "-Path $env:AZUROPT_JUNC_PARENT "
+        "-Name $env:AZUROPT_JUNC_NAME "
+        "-Value $env:AZUROPT_JUNC_TARGET "
+        "-ErrorAction Stop | Out-Null"
+    )
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"创建 NTFS 目录联接失败: {(res.stderr or res.stdout).strip()}")
+
+
+def copy_tree_verified(
+    src_root: pathlib.Path,
+    dst_root: pathlib.Path,
+    skip_spcb: bool = False,
+    check_conflicts: bool = True,
+) -> tuple[int, int]:
+    dirs, files, reparse_hits = walk_safe_tree(src_root)
+    if reparse_hits:
+        raise RuntimeError(
+            f"源目录 {src_root} 内存在嵌套重解析点/联接 ({reparse_hits[0]})，为防跨目录操作已中止。"
+        )
+    spcb_root = (src_root / SHADER_CACHE_REL).resolve()
+    selected_files: list[tuple[pathlib.Path, pathlib.Path, int]] = []
+    skipped_spcb_cnt = 0
+    for fp, sz in files:
+        if skip_spcb and fp.suffix.lower() == ".spcb":
+            try:
+                fp.resolve().relative_to(spcb_root)
+                skipped_spcb_cnt += 1
+                continue
+            except ValueError:
+                pass
+        rel = fp.relative_to(src_root)
+        dst_fp = dst_root / rel
+        if check_conflicts and dst_fp.exists():
+            if dst_fp.is_dir() or sha256_file(dst_fp) != sha256_file(fp):
+                raise RuntimeError(f"目标位置已存在不同内容的文件，拒绝覆盖: {dst_fp}")
+        selected_files.append((fp, dst_fp, sz))
+
+    for d in sorted(dirs, key=lambda p: len(p.parts)):
+        (dst_root / d.relative_to(src_root)).mkdir(parents=True, exist_ok=True)
+
+    copied_cnt = 0
+    for fp, dst_fp, _sz in selected_files:
+        dst_fp.parent.mkdir(parents=True, exist_ok=True)
+        if dst_fp.exists() and sha256_file(dst_fp) == sha256_file(fp):
+            continue
+        shutil.copy2(fp, dst_fp)
+        if sha256_file(dst_fp) != sha256_file(fp):
+            raise RuntimeError(f"文件复制后 SHA-256 校验不一致: {dst_fp}")
+        copied_cnt += 1
+    return copied_cnt, skipped_spcb_cnt
+
+
+def safe_remove_regular_tree(root: pathlib.Path) -> None:
+    dirs, files, reparse_hits = walk_safe_tree(root)
+    if reparse_hits:
+        raise RuntimeError(f"清理临时旧目录时发现重解析点 {reparse_hits[0]}，已中止删除。")
+    for fp, _sz in files:
+        set_file_readonly(fp, False)
+        fp.unlink()
+    for d in sorted(dirs, key=lambda p: len(p.parts), reverse=True):
+        d.rmdir()
+    root.rmdir()
+
+
+def cmd_cache_status(temp_root_override: str | None = None) -> None:
+    manjuu_dir, src_label = resolve_temp_manjuu_dir(temp_root_override)
+    src_vol = pathlib.Path(manjuu_dir.anchor).drive or manjuu_dir.anchor
+    dst_vol = pathlib.Path(MIGRATED_CACHE_DIR.anchor).drive or MIGRATED_CACHE_DIR.anchor
+    info = get_reparse_info(manjuu_dir)
+    managed = is_our_managed_junction(manjuu_dir, MIGRATED_CACHE_DIR)
+
+    print("=== 着色器缓存状态 ===")
+    print(f"  源缓存目录 : {manjuu_dir} (卷 {src_vol}, 来源: {src_label})")
+    print(f"  迁移目标   : {MIGRATED_CACHE_DIR} (卷 {dst_vol})")
+    if src_vol.lower() == dst_vol.lower():
+        print("  [提示] 源目录与游戏目录位于同一磁盘卷，迁移仅集中管理目录，不改变物理写入磁盘。")
+
+    if managed:
+        print(f"  目录类型   : 本工具托管的 NTFS 目录联接 (Junction) -> {info['target']}")
+    elif info["is_reparse"]:
+        tag_desc = "NTFS Junction" if info["is_junction"] else f"重解析点(tag=0x{info['tag']:x})"
+        print(f"  目录类型   : [外部/非本工具托管] {tag_desc} -> {info['target']}")
+    elif info["exists"] and info["is_dir"]:
+        print("  目录类型   : 普通目录（未迁移）")
+    elif info["exists"]:
+        print("  目录类型   : [异常] 非目录文件")
+    else:
+        print("  目录类型   : 当前不存在")
+
+    if managed:
+        cnt_d, sz_d, _ = safe_scan_spcb(MIGRATED_CACHE_DIR)
+        print(f"  生效缓存   : {cnt_d} 个 .spcb 文件，共 {sz_d / (1024*1024):.2f} MiB (位于 {MIGRATED_CACHE_DIR / SHADER_CACHE_REL})")
+    elif not info["is_reparse"] and info["is_dir"]:
+        cnt_c, sz_c, _ = safe_scan_spcb(manjuu_dir)
+        print(f"  生效缓存   : {cnt_c} 个 .spcb 文件，共 {sz_c / (1024*1024):.2f} MiB (位于 {manjuu_dir / SHADER_CACHE_REL})")
+        if MIGRATED_CACHE_DIR.exists() and not get_reparse_info(MIGRATED_CACHE_DIR)["is_reparse"]:
+            cnt_d, sz_d, _ = safe_scan_spcb(MIGRATED_CACHE_DIR)
+            print(f"  迁移目录残留 : {cnt_d} 个 .spcb 文件，共 {sz_d / (1024*1024):.2f} MiB")
+    elif info["is_reparse"]:
+        print("  生效缓存   : 已跳过扫描（外部联接，为保证安全不自动下钻）")
+    else:
+        print("  生效缓存   : 0 个 .spcb 文件，共 0.00 MiB")
+
+
+def cmd_cache_clean(temp_root_override: str | None = None) -> None:
+    manjuu_dir, _ = resolve_temp_manjuu_dir(temp_root_override)
+    with operation_lock():
+        running = find_running_game_processes()
+        if running:
+            raise SystemExit(f"检测到游戏正在运行 ({running[0]})，请先退出游戏再清理缓存。")
+
+        info = get_reparse_info(manjuu_dir)
+        managed = is_our_managed_junction(manjuu_dir, MIGRATED_CACHE_DIR)
+        if info["is_reparse"] and not managed:
+            raise SystemExit(
+                f"安全中止：{manjuu_dir} 是非本工具创建的外部重解析点/联接 (-> {info['target']})，拒绝穿越清理。"
+            )
+        if MIGRATED_CACHE_DIR.exists() and get_reparse_info(MIGRATED_CACHE_DIR)["is_reparse"]:
+            raise SystemExit(f"安全中止：迁移目标 {MIGRATED_CACHE_DIR} 本身是重解析点，拒绝清理。")
+
+        total_removed, total_freed = 0, 0
+        if managed:
+            r, f = safe_clean_spcb_under(MIGRATED_CACHE_DIR)
+            total_removed += r
+            total_freed += f
+        else:
+            if info["exists"] and info["is_dir"]:
+                r, f = safe_clean_spcb_under(manjuu_dir)
+                total_removed += r
+                total_freed += f
+            if MIGRATED_CACHE_DIR.exists() and MIGRATED_CACHE_DIR.is_dir():
+                r, f = safe_clean_spcb_under(MIGRATED_CACHE_DIR)
+                total_removed += r
+                total_freed += f
+        print(f"[Cache Clean] 已安全清理 {total_removed} 个 .spcb 缓存文件，释放 {total_freed / (1024*1024):.2f} MiB。")
+    cmd_cache_status(temp_root_override)
+
+
+def cmd_cache_migrate(
+    clean_existing_junction: bool = False,
+    keep_spcb: bool = False,
+    temp_root_override: str | None = None,
+) -> None:
+    manjuu_dir, _ = resolve_temp_manjuu_dir(temp_root_override)
+    with operation_lock():
+        running = find_running_game_processes()
+        if running:
+            raise SystemExit(f"检测到游戏正在运行 ({running[0]})，请先退出游戏再迁移缓存。")
+
+        if get_reparse_info(MIGRATED_CACHE_DIR)["is_reparse"]:
+            raise SystemExit(f"安全中止：目标目录 {MIGRATED_CACHE_DIR} 本身是重解析点，无法作为迁移目标。")
+        MIGRATED_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+        info = get_reparse_info(manjuu_dir)
+        if is_our_managed_junction(manjuu_dir, MIGRATED_CACHE_DIR):
+            print(f"[Cache Migrate] 目录联接已就绪并指向目标目录: {MIGRATED_CACHE_DIR}")
+            if clean_existing_junction:
+                r, f = safe_clean_spcb_under(MIGRATED_CACHE_DIR)
+                print(f"[Cache Migrate] 按 --clean 要求已清理 {r} 个 .spcb 文件（{f / (1024*1024):.2f} MiB）。")
+            else:
+                print("  提示：当前已迁移，未删除现有缓存；如需清理 .spcb 请运行 cache-clean 或附加 --clean。")
+            cmd_cache_status(temp_root_override)
+            return
+
+        if info["is_reparse"]:
+            raise SystemExit(
+                f"安全中止：{manjuu_dir} 存在非本工具创建的重解析点/联接 (-> {info['target']})，拒绝自动删除或覆盖。"
+            )
+        if info["exists"] and not info["is_dir"]:
+            raise SystemExit(f"安全中止：{manjuu_dir} 是普通文件而非目录，拒绝迁移。")
+
+        probe = manjuu_dir.parent / f".azuropt_junc_probe_{os.getpid()}_{time.time_ns()}"
+        try:
+            create_ntfs_junction(probe, MIGRATED_CACHE_DIR)
+        finally:
+            if get_reparse_info(probe)["exists"]:
+                try:
+                    os.rmdir(probe)
+                except OSError:
+                    pass
+
+        if info["exists"] and info["is_dir"]:
+            copied_cnt, skipped_spcb = copy_tree_verified(
+                manjuu_dir, MIGRATED_CACHE_DIR, skip_spcb=not keep_spcb, check_conflicts=True
+            )
+            old_backup = manjuu_dir.parent / f".manjuu.azuropt_old_{os.getpid()}_{time.time_ns()}"
+            os.rename(manjuu_dir, old_backup)
+            try:
+                create_ntfs_junction(manjuu_dir, MIGRATED_CACHE_DIR)
+                if not is_our_managed_junction(manjuu_dir, MIGRATED_CACHE_DIR):
+                    raise RuntimeError("新创建的目录联接归属核验失败。")
+            except Exception:
+                if get_reparse_info(manjuu_dir)["is_reparse"]:
+                    try:
+                        os.rmdir(manjuu_dir)
+                    except OSError:
+                        pass
+                if not get_reparse_info(manjuu_dir)["exists"] and old_backup.exists():
+                    os.rename(old_backup, manjuu_dir)
+                raise
+            safe_remove_regular_tree(old_backup)
+            print(
+                f"[Cache Migrate] 已迁移完成：保留并复制 {copied_cnt} 个常规文件，"
+                f"清理旧 .spcb {skipped_spcb} 个，已创建联接 {manjuu_dir} -> {MIGRATED_CACHE_DIR}"
+            )
+        else:
+            create_ntfs_junction(manjuu_dir, MIGRATED_CACHE_DIR)
+            print(f"[Cache Migrate] 已创建目录联接: {manjuu_dir} -> {MIGRATED_CACHE_DIR}")
+    cmd_cache_status(temp_root_override)
+
+
+def cmd_cache_restore(temp_root_override: str | None = None) -> None:
+    manjuu_dir, _ = resolve_temp_manjuu_dir(temp_root_override)
+    with operation_lock():
+        running = find_running_game_processes()
+        if running:
+            raise SystemExit(f"检测到游戏正在运行 ({running[0]})，请先退出游戏再还原缓存位置。")
+
+        info = get_reparse_info(manjuu_dir)
+        if not info["exists"]:
+            manjuu_dir.mkdir(parents=True, exist_ok=True)
+            print(f"[Cache Restore] 原路径不存在，已新建普通目录: {manjuu_dir}")
+            cmd_cache_status(temp_root_override)
+            return
+        if not info["is_reparse"]:
+            print(f"[Cache Restore] {manjuu_dir} 当前已是普通目录，无需解除联接。")
+            cmd_cache_status(temp_root_override)
+            return
+        if not is_our_managed_junction(manjuu_dir, MIGRATED_CACHE_DIR):
+            raise SystemExit(
+                f"安全中止：{manjuu_dir} 是外部重解析点/联接 (-> {info['target']})，并非本工具创建，拒绝解除。"
+            )
+
+        staging = manjuu_dir.parent / f".manjuu.azuropt_restore_{os.getpid()}_{time.time_ns()}"
+        staging.mkdir(parents=True, exist_ok=True)
+        copied_cnt = 0
+        try:
+            if MIGRATED_CACHE_DIR.exists() and not get_reparse_info(MIGRATED_CACHE_DIR)["is_reparse"]:
+                copied_cnt, _ = copy_tree_verified(
+                    MIGRATED_CACHE_DIR, staging, skip_spcb=True, check_conflicts=False
+                )
+            os.rmdir(manjuu_dir)
+            try:
+                os.rename(staging, manjuu_dir)
+            except Exception:
+                create_ntfs_junction(manjuu_dir, MIGRATED_CACHE_DIR)
+                raise
+        except Exception:
+            if staging.exists():
+                try:
+                    safe_remove_regular_tree(staging)
+                except OSError:
+                    pass
+            raise
+        print(
+            f"[Cache Restore] 已解除目录联接并恢复普通目录: {manjuu_dir}"
+            f"（已迁回 {copied_cnt} 个非 .spcb 常规文件，迁移目录旧 .spcb 保留未删）。"
+        )
+    cmd_cache_status(temp_root_override)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Azur Promilia 本地性能优化 Mod 工具")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_apply = sub.add_parser("apply", help="备份原版并应用优化预设")
+    p_apply.add_argument("--profile", default="balanced", choices=list(PROFILES.keys()))
+    p_apply.add_argument("--refresh-backup", action="store_true", help="游戏更新后归档旧备份并用新版原版文件重建基线")
+    p_restore = sub.add_parser("restore", help="无损还原原版文件")
+    p_restore.add_argument("--force", action="store_true", help="强制用备份覆盖未知版本的现场文件")
+    sub.add_parser("status", help="查看当前生效参数")
+    p_verify = sub.add_parser("verify", help="分析最新 Player.log 核验优化是否生效")
+    p_verify.add_argument("--log-file", default=None, help="指定自定义 Player.log 路径")
+    p_cs = sub.add_parser("cache-status", help="查看着色器缓存占用与联接状态")
+    p_cs.add_argument("--temp-root", default=None, help="显式指定临时目录根路径（默认自动解析 %TEMP%）")
+    p_cc = sub.add_parser("cache-clean", help="清理堆积的 .spcb 着色器缓存文件（保留联接）")
+    p_cc.add_argument("--temp-root", default=None, help="显式指定临时目录根路径")
+    p_cm = sub.add_parser("cache-migrate", help="通过 NTFS 联接将着色器缓存迁移至游戏目录")
+    p_cm.add_argument("--temp-root", default=None, help="显式指定临时目录根路径")
+    p_cm.add_argument("--clean", action="store_true", help="若联接已存在，仍顺带清理现有 .spcb 文件")
+    p_cm.add_argument("--keep-spcb", action="store_true", help="首次迁移时保留原有 .spcb 文件一并迁移")
+    p_cr = sub.add_parser("cache-restore", help="解除 NTFS 联接并恢复默认临时缓存目录")
+    p_cr.add_argument("--temp-root", default=None, help="显式指定临时目录根路径")
+    args = parser.parse_args()
+
+    if args.cmd == "apply":
+        cmd_apply(args.profile, refresh_backup=args.refresh_backup)
+    elif args.cmd == "restore":
+        cmd_restore(force=args.force)
+    elif args.cmd == "status":
+        cmd_status()
+    elif args.cmd == "verify":
+        rc = cmd_verify(pathlib.Path(args.log_file) if args.log_file else None)
+        raise SystemExit(rc)
+    elif args.cmd == "cache-status":
+        cmd_cache_status(temp_root_override=args.temp_root)
+    elif args.cmd == "cache-clean":
+        cmd_cache_clean(temp_root_override=args.temp_root)
+    elif args.cmd == "cache-migrate":
+        cmd_cache_migrate(
+            clean_existing_junction=args.clean,
+            keep_spcb=args.keep_spcb,
+            temp_root_override=args.temp_root,
+        )
+    elif args.cmd == "cache-restore":
+        cmd_cache_restore(temp_root_override=args.temp_root)
+
+
+if __name__ == "__main__":
+    main()

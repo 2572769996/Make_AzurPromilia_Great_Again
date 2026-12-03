@@ -1,0 +1,11 @@
+# Local runtime state, backups, caches and Python bytecode
+**/backup/
+**/ShaderCache_Manjuu/
+**/state.json
+**/.operation.lock
+**/.txn.json
+**/.txn_rollback/
+**/__pycache__/
+*.pyc
+*.orig
+*.tmp
