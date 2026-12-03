@@ -1,15 +1,16 @@
-AzurOptMod v3.1 — 蓝色星原：旅谣 本地性能优化 Mod（可一键还原）
+AzurOptMod v0.0.2 — 蓝色星原：旅谣 本地性能优化 Mod（可一键还原）
 ==============================================================
 
 一、修改范围（不改变二进制文件长度与结构，首次运行原子创建只读原版备份至 backup\）
 1. AzurPromilia_Data\boot.config
    - d3d11-runtime-async-shader: 保持原版 0（及原版 9 项同步前缀与 5.0 ms 预算；经实测与 Dump 反汇编确认，开启引擎内置 15 线程 D3D11 异步编译会在新建 .spcb 时触发多线程文件竞态并在 UnityPlayer.dll+0x6937e1 引发 0xC0000005 空指针闪退）
+   - manjuu-enable-shader-memory-optimization: 保持原版 1（经实测该项不关闭 ShaderProgramCodeCache .spcb 落盘，保持原版更稳妥）
    - manjuu-enable-shader-variant-recording: 1 -> 0
    - gc-max-time-slice: 3 -> 2（更细粒度增量 GC 切片）
    - memorysetup-bucket-allocator-block-count: 80 -> 256（扩容小对象池；本机实测日志中 [ALLOC_BUCKET] 失败计数从 119 万+ 降至 0）
    - memorysetup-main/thread/cache/gfx-main-allocator-block-size=67108864（64 MB；本机实测 CacheObjects 峰值块数从 48 降至 6、大块溢出降至 0 B）
    - memorysetup-gfx-thread-allocator-block-size=33554432（32 MB）、typetree=8 MB、temp-main=16 MB、job-temp=16 MB、job-temp-bg=8 MB、preload=4 MB
-   - [mimalloc 档额外] memorysetup-main-allocator=mimalloc + disable-bucket-allocator=1 + arena-eager-commit=1 + purge-delay=2000
+   - [mimalloc 档额外] memorysetup-main-allocator=mimalloc + disable-bucket-allocator=1 + arena-eager-commit=1 + purge-delay=-1 + purge-decommits=0（禁用高频 decommit 页面回收；本机实测将 12.2 GiB/8,000 次页面回收与 9,900 次系统提交降至 0/0/2，纯大世界平均 FPS 较原版提升约 +10.9 FPS）
 
 2. AzurPromilia_Data\globalgamemanagers（精确修改 QualitySettings 二进制字段，文件字节长度零变化）
    以下列出 4 个预设的 Ultra / Medium 实际参数：

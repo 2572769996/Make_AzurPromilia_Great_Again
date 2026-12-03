@@ -10,7 +10,7 @@
 
 1. **Unity 引擎底层内存分配器重构（`boot.config`）**
    - 针对原版大世界游玩 2–3 分钟内 `[ALLOC_BUCKET]` 80 块顶满、触发数百万至上千万次小对象分配失败以及 `ALLOC_CACHEOBJECTS_MAIN` / `ALLOC_DEFAULT_MAIN` 频繁拆块溢出的问题：
-   - **Mimalloc 极速档（推荐）**：启用引擎内置的 Microsoft 无锁 `mimalloc` 主分配器（`memorysetup-main-allocator=mimalloc` + `disable-bucket-allocator=1` + `arena-eager-commit=1` + `purge-delay=2000`），并全面扩容 `main/thread/cache/gfx-main` 块至 `64 MB`、`gfx-thread` 至 `32 MB`、`temp-main/job-temp` 至 `16 MB`、`typetree/job-temp-bg` 至 `8 MB`、`preload` 至 `4 MB`。
+   - **Mimalloc 极速档（推荐）**：启用引擎内置的 Microsoft 无锁 `mimalloc` 主分配器（`memorysetup-main-allocator=mimalloc` + `disable-bucket-allocator=1` + `arena-eager-commit=1` + `purge-delay=-1` + `purge-decommits=0`，彻底消除高频 `MEM_DECOMMIT` 页面回收与缺页中断抖动），并全面扩容 `main/thread/cache/gfx-main` 块至 `64 MB`、`gfx-thread` 至 `32 MB`、`temp-main/job-temp` 至 `16 MB`、`typetree/job-temp-bg` 至 `8 MB`、`preload` 至 `4 MB`。
    - **均衡/帧率/视距档**：将 `memorysetup-bucket-allocator-block-count` 从 `80` 扩至 `256` 并同步全分配器扩容。
    - 收紧增量 GC 时间片 `gc-max-time-slice: 3 -> 2`，关闭运行时变体录制 `manjuu-enable-shader-variant-recording: 1 -> 0`。
    - **稳定性说明**：刻意将 `d3d11-runtime-async-shader` 保持为原版 `0`（及原版 9 项同步前缀与 `5.0 ms` 预算）。经实测与 CrashDump 反汇编定位，开启引擎内建的 15 线程 D3D11 异步编译会在新建 `.spcb` 时触发多线程文件写/读竞态，并在 `UnityPlayer.dll+0x6937e1` 引发 `0xC0000005` 空指针闪退。
@@ -30,7 +30,7 @@
 
 ## 快速使用（需要 Windows 10/11 + Python 3.10+）
 
-1. 前往 [Releases](https://github.com/wakin721/Make_AzurPromilia_Great_Again/releases) 下载 `AzurOptMod-v0.0.1.zip`（或克隆本仓库）。
+1. 前往 [Releases](https://github.com/wakin721/Make_AzurPromilia_Great_Again/releases) 下载 `AzurOptMod-v0.0.2.zip`（或克隆本仓库）。
 2. 将 `AzurOptMod` 整个文件夹解压到游戏根目录 `AzurPromilia_Game\` 下，使其与 `AzurPromilia.exe`、`AzurPromilia_Data` 同级：
    ```text
    AzurPromilia_Game/

@@ -92,12 +92,13 @@ BASE_BOOT_MIMALLOC = {
     "memorysetup-main-allocator": "mimalloc",
     "memorysetup-mimalloc-disable-bucket-allocator": "1",
     "memorysetup-mimalloc-arena-eager-commit": "1",
-    "memorysetup-mimalloc-purge-delay": "2000",
+    "memorysetup-mimalloc-purge-delay": "-1",
+    "memorysetup-mimalloc-purge-decommits": "0",
 }
 
 PROFILES = {
     "balanced": {
-        "description": "v3.1 均衡优化档（零闪退稳妥）：关闭有竞态 Bug 的 D3D11 异步编译，保留全分配器扩容 + 8 GiB 全相机流送 + 6 ms/64 MB 上传 + 地形覆写柔化",
+        "description": "v0.0.2 均衡优化档（零闪退稳妥）：全分配器 64 MB 扩容 + 256 桶块 + 8 GiB 全相机流送 + 6 ms/64 MB 上传 + 地形覆写柔化",
         "boot_config": BASE_BOOT_DYNAMIC,
         "ultra": {
             "anisotropicTextures": 2,
@@ -131,7 +132,7 @@ PROFILES = {
         },
     },
     "mimalloc": {
-        "description": "v3.1 Mimalloc 极速档（零闪退推荐）：Microsoft 无锁 mimalloc + 全分配器扩容 + 8 GiB 全相机流送 + 6 ms/64 MB 上传（已关闭有竞态的 D3D11 异步编译）",
+        "description": "v0.0.2 Mimalloc 极速档（强烈推荐）：Microsoft 无锁 mimalloc（purge-delay=-1 + purge-decommits=0 彻底消除高频回收抖动）+ 全分配器扩容 + 8 GiB 全相机流送",
         "boot_config": BASE_BOOT_MIMALLOC,
         "ultra": {
             "anisotropicTextures": 2,
@@ -165,7 +166,7 @@ PROFILES = {
         },
     },
     "fps_max": {
-        "description": "v3.1 帧率优先档（零闪退）：保留 8 GiB 全相机流送 + 64 MB 上传 + 全分配器扩容，收紧远景地形以换取最高帧率（已关闭有竞态的 D3D11 异步编译）",
+        "description": "v0.0.2 帧率优先档：8 GiB 全相机流送 + 64 MB 上传 + 全分配器扩容，收紧远景地形以换取最高帧率",
         "boot_config": BASE_BOOT_DYNAMIC,
         "ultra": {
             "anisotropicTextures": 2,
@@ -199,7 +200,7 @@ PROFILES = {
         },
     },
     "max_distance": {
-        "description": "v3.1 极致视距档（16 GB 显存，零闪退）：10 GiB 全相机流送 + 8 ms/128 MB 上传 + 全分配器扩容 + 地形覆写与 30m 过渡（已关闭有竞态的 D3D11 异步编译）",
+        "description": "v0.0.2 极致视距档（16 GB 显存）：10 GiB 全相机流送 + 8 ms/128 MB 上传 + 全分配器扩容 + 地形覆写与 30m 过渡",
         "boot_config": BASE_BOOT_DYNAMIC,
         "ultra": {
             "anisotropicTextures": 2,
@@ -239,6 +240,7 @@ MOD_ONLY_BOOT_KEYS = {
     "memorysetup-mimalloc-disable-bucket-allocator",
     "memorysetup-mimalloc-arena-eager-commit",
     "memorysetup-mimalloc-purge-delay",
+    "memorysetup-mimalloc-purge-decommits",
     "memorysetup-main-allocator-block-size",
     "memorysetup-thread-allocator-block-size",
     "memorysetup-cache-allocator-block-size",
@@ -1007,12 +1009,14 @@ def cmd_status() -> None:
         "d3d11-runtime-async-shader",
         "d3d11-runtime-async-shader-wait-budget-ms",
         "d3d11-runtime-async-shader-sync-prefixes",
+        "manjuu-enable-shader-memory-optimization",
         "manjuu-enable-shader-variant-recording",
         "gc-max-time-slice",
         "memorysetup-main-allocator",
         "memorysetup-mimalloc-disable-bucket-allocator",
         "memorysetup-mimalloc-arena-eager-commit",
         "memorysetup-mimalloc-purge-delay",
+        "memorysetup-mimalloc-purge-decommits",
         "memorysetup-bucket-allocator-block-count",
         "memorysetup-main-allocator-block-size",
         "memorysetup-thread-allocator-block-size",
@@ -1191,6 +1195,9 @@ def cmd_verify(log_path: pathlib.Path | None = None) -> int:
                     "Overflow Count",
                     "Mimalloc statistics",
                     "heap waits",
+                    "purged",
+                    "purges",
+                    "commits",
                     "peak rss",
                 )
             ):
