@@ -2,7 +2,7 @@
 解压到任意目录，双击 AzurOptMod工具箱.bat：注册表自动定位国服或日服，显示区服及目标路径，多目录可选择，0 取消，找不到可拖入游戏目录。
 工具箱 [9] 切换游戏目录，[10] 免日志启动当前客户端；开启与卸载两个 BAT 共用自动定位，也支持追加 --client jp / --game-dir "实际游戏目录"。
 日服日志自动使用 YostarJP/AzurPromiliaJP/Player.log；日服备份与记录独立保存在工具目录 clients/jp/<安装目录标识>/，国服旧位置保持兼容。
-日服缓存位置未确认；工具箱 [5] 手动输入 ShaderProgramCodeCache 的直接父目录，CLI 用 --cache-root 指定，未指定不会操作国服缓存。
+日服缓存自动定位到 %TEMP%/YostarJP/AzurPromiliaJP/ShaderProgramCodeCache；工具箱 [5] 直接显示缓存路径，可查看、清理、迁移和还原。自定义临时目录用 --temp-root，自定义日服缓存父目录用 --cache-root。
 保留 performance / balanced / quality 三档；以下历史性能测试数据为国服数据，日服游戏内性能尚未实测。
 示例：py -3 mod_tool.py status --client jp
 ==============================================================

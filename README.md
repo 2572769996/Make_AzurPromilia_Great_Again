@@ -13,6 +13,7 @@
 ```powershell
 py -3 AzurOptMod\mod_tool.py locate
 py -3 AzurOptMod\mod_tool.py status --client jp
+py -3 AzurOptMod\mod_tool.py cache-status --client jp
 py -3 AzurOptMod\mod_tool.py apply --profile balanced --client jp
 py -3 AzurOptMod\mod_tool.py restore --game-dir "D:\YostarGames\AZUPRO_JP"
 ```
@@ -21,9 +22,9 @@ py -3 AzurOptMod\mod_tool.py restore --game-dir "D:\YostarGames\AZUPRO_JP"
 
 国服备份沿用工具目录的旧位置；日服备份、事务和安装记录独立存放在 `<工具目录>/clients/jp/<安装目录标识>/`，避免与国服混用。QualitySettings 根据文件对象表定位，不依赖国服绝对偏移，仍保留 v0.0.4 的布局、原值、边界和提交前哈希检查。
 
-**日服缓存必须指定真实位置。** 工具箱 `[5]` 会询问 `ShaderProgramCodeCache` 的直接父目录，CLI 则添加 `--cache-root "实际父目录"`；迁移目标是游戏目录下的 `AzurOptMod_ShaderCache_JP`。未指定时停止操作，不默认使用国服 `%TEMP%/manjuu`。
+**日服缓存自动定位。** 默认路径为 `%TEMP%/YostarJP/AzurPromiliaJP/ShaderProgramCodeCache`，临时目录根路径复用环境变量、用户注册表和默认目录解析，无需手填用户名或缓存路径。工具箱 `[5]` 会显示当前缓存路径，可查看占用、清理、迁移和还原；迁移目标为游戏目录下的 `AzurOptMod_ShaderCache_JP`。自定义临时目录可用 `--temp-root "临时目录根"`，自定义日服缓存位置可用 `--cache-root "ShaderProgramCodeCache 的直接父目录"`。清理范围限于所选区服着色器目录中的 `.spcb` 文件。
 
-测试：`py -3 -B -m unittest discover -v`。核心工具不新增依赖；监控沿用上游 `psutil`，未安装时仅跳过监控专用测试。已用实际日服原版配置副本验证三档安装与无损还原；游戏内性能收益及 Mimalloc 生效需运行后另行核验。
+测试：`py -3 -B -m unittest discover -v`。核心工具不新增依赖；监控沿用上游 `psutil`，未安装时仅跳过监控专用测试。已验证本机日服真实缓存自动定位，并在临时目录验证自动/自定义路径下的真实 NTFS 联接迁移、重复迁移、清理和还原。已用实际日服原版配置副本验证三档安装与无损还原；游戏内性能收益及 Mimalloc 生效需运行后另行核验。
 
 ## ⚠️ 免责声明 / Disclaimer
 

@@ -1,6 +1,7 @@
 import contextlib
 import importlib.util
 import io
+import os
 import pathlib
 import struct
 import subprocess
@@ -153,26 +154,57 @@ class ClientSupportTests(unittest.TestCase):
                     mod.cmd_apply("balanced")
             self.assertEqual((data / "boot.config").read_bytes(), updated)
 
-    def test_jp_cache_requires_explicit_root_and_only_cleans_shader_subtree(self):
+    def test_jp_cache_autodetects_temp_namespace_and_only_cleans_shader_subtree(self):
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
             self.make_game(root, "AzurPromiliaJP", 948344)
             mod.configure_game_root(root)
-            with self.assertRaises(RuntimeError):
-                mod.resolve_temp_manjuu_dir()
-            cn_file = root / "CN/AzurPromilia/ShaderProgramCodeCache/keep.spcb"
-            jp_file = root / "JP/ShaderProgramCodeCache/remove.spcb"
+            temp_root = root / "user temp"
+            cn_file = temp_root / "manjuu/AzurPromilia/ShaderProgramCodeCache/keep.spcb"
+            jp_file = temp_root / "YostarJP/AzurPromiliaJP/ShaderProgramCodeCache/remove.spcb"
             for path in (cn_file, jp_file):
                 path.parent.mkdir(parents=True)
                 path.write_bytes(b"shader")
             (jp_file.parent / "keep.txt").write_bytes(b"keep")
-            mod.JP_CACHE_ROOT = root / "JP"
-            self.assertEqual(mod.resolve_temp_manjuu_dir()[0], root / "JP")
-            with mock.patch.object(mod, "find_running_game_processes", return_value=[]), contextlib.redirect_stdout(io.StringIO()):
-                mod.cmd_cache_clean()
+            with mock.patch.dict(os.environ, {"TEMP": str(temp_root)}):
+                self.assertEqual(mod.resolve_temp_manjuu_dir()[0], jp_file.parent.parent)
+                with mock.patch.object(mod, "find_running_game_processes", return_value=[]), contextlib.redirect_stdout(io.StringIO()):
+                    mod.cmd_cache_clean()
             self.assertTrue(cn_file.exists())
             self.assertFalse(jp_file.exists())
             self.assertTrue((jp_file.parent / "keep.txt").exists())
+
+    def test_cache_auto_paths_follow_client_and_explicit_temp_root(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            temp_root = root / "user temp"
+            override = root / "custom temp"
+            for stem, client, relative in (
+                ("AzurPromilia", "cn", "manjuu"),
+                ("AzurPromiliaJP", "jp", "YostarJP/AzurPromiliaJP"),
+            ):
+                with self.subTest(client=client):
+                    self.make_game(root, stem, 948344)
+                    mod.configure_game_root(root, client=client)
+                    with mock.patch.dict(os.environ, {"TEMP": str(temp_root)}):
+                        self.assertEqual(mod.resolve_temp_manjuu_dir()[0], temp_root / relative)
+                        self.assertEqual(mod.resolve_temp_manjuu_dir(str(override))[0], override / relative)
+
+    def test_toolbox_cache_status_needs_no_manual_cache_path(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            self.make_game(root, "AzurPromiliaJP", 948344)
+            cache_root = root / "user temp/YostarJP/AzurPromiliaJP"
+            (cache_root / "ShaderProgramCodeCache").mkdir(parents=True)
+            result = subprocess.run(
+                [sys.executable, str(SOURCE), "--game-dir", str(root), "menu", "--client", "jp"],
+                input="5\n1\n\n0\n", capture_output=True, text=True, encoding="utf-8",
+                env={**os.environ, "TEMP": str(root / "user temp"), "PYTHONIOENCODING": "utf-8"},
+                cwd=temp, timeout=20,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(str(cache_root), result.stdout)
+            self.assertIn("0 个 .spcb", result.stdout)
 
     def test_running_game_prevents_transaction_recovery_writes(self):
         for command in (mod.cmd_restore, lambda: mod.cmd_apply("balanced")):
@@ -208,31 +240,36 @@ class ClientSupportTests(unittest.TestCase):
                     mod.resolve_temp_manjuu_dir()
 
     def test_jp_cache_junction_can_be_migrated_cleaned_and_restored_via_cli(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = pathlib.Path(temp)
-            self.make_game(root, "AzurPromiliaJP", 948344)
-            cache_root = root / "jp-cache"
-            shader = cache_root / "ShaderProgramCodeCache"
-            shader.mkdir(parents=True)
-            (shader / "old.spcb").write_bytes(b"old")
-            (shader / "keep.txt").write_bytes(b"keep")
-            try:
-                for command in ("cache-migrate", "cache-migrate", "cache-clean", "cache-restore"):
-                    # Exercise the CLI parser and real junctions on disposable files.
-                    # A real game on this machine must not affect this sandbox test.
-                    argv = [str(SOURCE), "--game-dir", str(root), command, "--cache-root", str(cache_root)]
-                    with mock.patch.object(sys, "argv", argv), mock.patch.object(mod, "find_running_game_processes", return_value=[]), contextlib.redirect_stdout(io.StringIO()):
-                        mod.main()
-                    if command == "cache-migrate":
-                        self.assertTrue(mod.get_reparse_info(cache_root)["is_junction"])
-                        (shader / "new.spcb").write_bytes(b"new")
-                self.assertFalse(mod.get_reparse_info(cache_root)["is_reparse"])
-                self.assertEqual((shader / "keep.txt").read_bytes(), b"keep")
-                self.assertFalse((shader / "new.spcb").exists())
-                self.assertFalse((shader / "old.spcb").exists())
-            finally:
-                if mod.get_reparse_info(cache_root)["is_junction"]:
-                    cache_root.rmdir()
+        for explicit in (True, False):
+            with self.subTest(explicit=explicit), tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {"TEMP": str(pathlib.Path(temp) / "user temp")}):
+                self._check_jp_cache_cli_lifecycle(pathlib.Path(temp), explicit)
+
+    def _check_jp_cache_cli_lifecycle(self, root, explicit):
+        self.make_game(root, "AzurPromiliaJP", 948344)
+        cache_root = root / ("jp-cache" if explicit else "user temp/YostarJP/AzurPromiliaJP")
+        shader = cache_root / "ShaderProgramCodeCache"
+        shader.mkdir(parents=True)
+        (shader / "old.spcb").write_bytes(b"old")
+        (shader / "keep.txt").write_bytes(b"keep")
+        try:
+            for command in ("cache-migrate", "cache-migrate", "cache-clean", "cache-restore"):
+                # Exercise the CLI parser and real junctions on disposable files.
+                # A real game on this machine must not affect this sandbox test.
+                argv = [str(SOURCE), "--game-dir", str(root), command]
+                if explicit:
+                    argv += ["--cache-root", str(cache_root)]
+                with mock.patch.object(sys, "argv", argv), mock.patch.object(mod, "find_running_game_processes", return_value=[]), contextlib.redirect_stdout(io.StringIO()):
+                    mod.main()
+                if command == "cache-migrate":
+                    self.assertTrue(mod.get_reparse_info(cache_root)["is_junction"])
+                    (shader / "new.spcb").write_bytes(b"new")
+            self.assertFalse(mod.get_reparse_info(cache_root)["is_reparse"])
+            self.assertEqual((shader / "keep.txt").read_bytes(), b"keep")
+            self.assertFalse((shader / "new.spcb").exists())
+            self.assertFalse((shader / "old.spcb").exists())
+        finally:
+            if mod.get_reparse_info(cache_root)["is_junction"]:
+                cache_root.rmdir()
 
     def test_cn_legacy_backups_remain_readable_and_cross_client_data_is_rejected(self):
         with tempfile.TemporaryDirectory() as temp:

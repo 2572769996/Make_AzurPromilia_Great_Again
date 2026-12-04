@@ -2157,9 +2157,7 @@ def is_game_running() -> bool:
 
 
 def resolve_temp_manjuu_dir(temp_root_override: str | None = None) -> tuple[pathlib.Path, str]:
-    if CLIENT == "jp":
-        if JP_CACHE_ROOT is None:
-            raise RuntimeError("请用 --cache-root 指定日服 ShaderProgramCodeCache 的直接父目录；不会默认操作国服缓存。")
+    if CLIENT == "jp" and JP_CACHE_ROOT is not None:
         cache_root = pathlib.Path(os.path.abspath(JP_CACHE_ROOT))
         if is_our_managed_junction(cache_root, MIGRATED_CACHE_DIR):
             return cache_root, "命令行/工具箱指定（日服）"
@@ -2168,26 +2166,28 @@ def resolve_temp_manjuu_dir(temp_root_override: str | None = None) -> tuple[path
         if not (cache_root / SHADER_CACHE_REL).is_dir():
             raise RuntimeError(f"未找到日服 ShaderProgramCodeCache: {cache_root / SHADER_CACHE_REL}")
         return cache_root, "命令行/工具箱指定（日服）"
+    _, stem, company = CLIENTS[CLIENT]
+    cache_relative = pathlib.Path(company) / stem if CLIENT == "jp" else pathlib.Path(company)
     if temp_root_override:
-        return pathlib.Path(temp_root_override).expanduser().resolve() / "manjuu", "命令行 --temp-root"
+        return pathlib.Path(temp_root_override).expanduser().resolve() / cache_relative, "命令行 --temp-root"
 
     env_temp = os.environ.get("TEMP") or os.environ.get("TMP")
     is_appcontainer = bool(
         env_temp and ("\\AppData\\Local\\Packages\\" in env_temp and "\\AC\\Temp" in env_temp)
     )
     if env_temp and not is_appcontainer:
-        return pathlib.Path(env_temp) / "manjuu", "环境变量 %TEMP%"
+        return pathlib.Path(env_temp) / cache_relative, "环境变量 %TEMP%"
 
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
             raw_val, _typ = winreg.QueryValueEx(key, "TEMP")
             expanded = os.path.expandvars(str(raw_val))
             if expanded:
-                return pathlib.Path(expanded) / "manjuu", "用户注册表 HKCU\\Environment\\TEMP"
+                return pathlib.Path(expanded) / cache_relative, "用户注册表 HKCU\\Environment\\TEMP"
     except OSError:
         pass
 
-    return pathlib.Path.home() / "AppData/Local/Temp/manjuu", "默认用户临时目录"
+    return pathlib.Path.home() / "AppData/Local/Temp" / cache_relative, "默认用户临时目录"
 
 
 def normalize_win_link_target(raw_target: str) -> str:
@@ -2933,7 +2933,6 @@ def _brief_status_line() -> str:
 
 
 def cmd_menu() -> None:
-    global JP_CACHE_ROOT
     while True:
         status_brief = _brief_status_line()
         print("\n" + "=" * 68)
@@ -2980,12 +2979,9 @@ def cmd_menu() -> None:
             elif choice == "4":
                 cmd_verify(None)
             elif choice == "5":
-                if CLIENT == "jp" and JP_CACHE_ROOT is None:
-                    raw_cache = input("请输入日服 ShaderProgramCodeCache 的直接父目录（留空返回）: ").strip().strip('"')
-                    if not raw_cache:
-                        continue
-                    JP_CACHE_ROOT = pathlib.Path(os.path.abspath(os.path.expandvars(raw_cache)))
+                cache_root, _ = resolve_temp_manjuu_dir()
                 print(f"\n着色器缓存治理（{CLIENTS[CLIENT][0]}）：")
+                print(f"  缓存路径: {cache_root / SHADER_CACHE_REL}")
                 print("  [1] 查看当前缓存占用与联接状态")
                 print("  [2] 清理并迁移出 C 盘（NTFS 目录联接至游戏盘）")
                 print("  [3] 仅清理堆积的 .spcb 文件（保留现有联接）")
@@ -3066,7 +3062,7 @@ def main() -> None:
     p_cr = sub.add_parser("cache-restore", parents=[common], help="解除 NTFS 联接并恢复默认临时缓存目录")
     p_cr.add_argument("--temp-root", default=None, help="显式指定临时目录根路径")
     for cache_parser in (p_cs, p_cc, p_cm, p_cr):
-        cache_parser.add_argument("--cache-root", type=pathlib.Path, help="日服 ShaderProgramCodeCache 的直接父目录")
+        cache_parser.add_argument("--cache-root", type=pathlib.Path, help="覆盖日服自动缓存路径，指定 ShaderProgramCodeCache 的直接父目录")
     args = parser.parse_args()
     cmd = args.cmd or "menu"
 
