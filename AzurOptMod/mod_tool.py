@@ -15,6 +15,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import winreg
 
@@ -26,6 +27,8 @@ STATE_FILE = MOD_DIR / "state.json"
 LOCK_FILE = MOD_DIR / ".operation.lock"
 TXN_FILE = MOD_DIR / ".txn.json"
 TXN_ROLLBACK_DIR = MOD_DIR / ".txn_rollback"
+CACHE_MIGRATION_STATE_FILE = MOD_DIR / ".cache_migration_state.json"
+CACHE_MIGRATION_MANIFEST_FILE = MOD_DIR / ".cache_migration_manifest.json"
 PLAYER_LOG = pathlib.Path.home() / "AppData/LocalLow/manjuu/AzurPromilia/Player.log"
 MIGRATED_CACHE_DIR = MOD_DIR / "ShaderCache_Manjuu"
 SHADER_CACHE_REL = pathlib.Path("AzurPromilia/ShaderProgramCodeCache")
@@ -36,12 +39,13 @@ GAME_EXE_NAME = "AzurPromilia.exe"
 
 
 def is_valid_game_root(path: pathlib.Path) -> bool:
+    # A single config file can be missing after an interrupted/manual change.
+    # restore is still able to rebuild it from a fully verified stock backup.
     try:
         return (
             path.is_dir()
             and (path / GAME_EXE_NAME).is_file()
-            and (path / BOOT_CONFIG_REL).is_file()
-            and (path / GGM_REL).is_file()
+            and (path / BOOT_CONFIG_REL).parent.is_dir()
         )
     except OSError:
         return False
@@ -204,7 +208,7 @@ def resolve_game_root(
                 return cand.resolve(), src
         raise SystemExit(
             f"[错误] 指定的游戏目录无效: {raw_explicit}\n"
-            f"请确认该目录（或其子目录 AzurPromilia_Game）包含 {GAME_EXE_NAME} 与 {BOOT_CONFIG_REL}。"
+            f"请确认该目录（或其子目录 AzurPromilia_Game）包含 {GAME_EXE_NAME} 与 AzurPromilia_Data 目录。"
         )
 
     # 2. Adjacent local placement (backward compatible with AzurPromilia_Game\AzurOptMod\)
@@ -267,7 +271,7 @@ def resolve_game_root(
             for cand in _expand_game_root_candidates(raw_in):
                 if is_valid_game_root(cand):
                     return cand.resolve(), "手动输入路径"
-            print(f"该目录未包含 {GAME_EXE_NAME} 与 {BOOT_CONFIG_REL}，请重新输入。")
+            print(f"该目录未包含 {GAME_EXE_NAME} 与 AzurPromilia_Data，请重新输入。")
 
     raise SystemExit(
         "[错误] 未能自动定位《蓝色星原：旅谣》游戏目录（已检查脚本父目录与 Windows 注册表）。\n"
@@ -313,6 +317,54 @@ QUALITY_FIELDS = [
     ("terrainFadeLength",                 180, "<f", 5.0,    5.0),
 ]
 
+QUALITY_FIELD_BOUNDS = {
+    "anisotropicTextures": (0, 2, "int"),
+    "lodBias": (0.01, 8.0, "float"),
+    "streamingMipmapsAddAllCameras": (0, 1, "int"),
+    "streamingMipmapsMemoryBudget": (1.0, 65536.0, "float"),
+    "streamingMipmapsRenderersPerFrame": (1, 1_000_000, "int"),
+    "streamingMipmapsMaxLevelReduction": (0, 16, "int"),
+    "streamingMipmapsMaxFileIORequests": (1, 1_000_000, "int"),
+    "asyncUploadTimeSlice": (1, 100, "int"),
+    "asyncUploadBufferSize": (1, 4096, "int"),
+    "terrainQualityOverrides": (0, 255, "int"),
+    "terrainDetailDistance": (0.0, 100_000.0, "float"),
+    "terrainBillboardStart": (0.0, 100_000.0, "float"),
+    "terrainFadeLength": (0.0, 100_000.0, "float"),
+}
+
+
+def validate_quality_value(name: str, value: object) -> None:
+    bounds = QUALITY_FIELD_BOUNDS.get(name)
+    if bounds is None:
+        raise RuntimeError(f"未知 QualitySettings 字段: {name}")
+    lo, hi, kind = bounds
+    if kind == "float":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise RuntimeError(f"QualitySettings 字段 {name} 不是数值: {value!r}")
+        numeric = float(value)
+        if not math.isfinite(numeric) or numeric < float(lo) or numeric > float(hi):
+            raise RuntimeError(
+                f"QualitySettings 字段 {name} 超出安全范围: {value!r}（允许 {lo}..{hi}）"
+            )
+    else:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise RuntimeError(f"QualitySettings 字段 {name} 不是整数: {value!r}")
+        if value < int(lo) or value > int(hi):
+            raise RuntimeError(
+                f"QualitySettings 字段 {name} 超出安全范围: {value!r}（允许 {lo}..{hi}）"
+            )
+
+
+def validate_quality_bytes(data: bytes) -> None:
+    for name, rel_off, fmt, _exp_u, _exp_m in QUALITY_FIELDS:
+        for base in (ULTRA_BASE, MEDIUM_BASE):
+            pos = base + rel_off
+            if pos + struct.calcsize(fmt) > QS_HEADER_OFF + QS_OBJ_SIZE:
+                raise RuntimeError(f"QualitySettings 字段 {name} 超出对象边界。")
+            value = struct.unpack_from(fmt, data, pos)[0]
+            validate_quality_value(name, value)
+
 # Note: d3d11-runtime-async-shader is intentionally kept at stock (0) because the engine's
 # 15-worker async PSO implementation has an upstream race on ShaderProgramCodeCache/*.spcb
 # that can trigger a NULL-pointer read crash at UnityPlayer.dll+0x6937e1 (0xC0000005).
@@ -330,6 +382,9 @@ BASE_BOOT_DYNAMIC = {
     "memorysetup-job-temp-allocator-block-size": "16777216",
     "memorysetup-job-temp-allocator-block-size-background": "8388608",
     "memorysetup-temp-allocator-size-preload-manager": "4194304",
+    "memorysetup-temp-allocator-size-job-worker": "2097152",
+    "memorysetup-temp-allocator-size-gfx": "2097152",
+    "memorysetup-temp-allocator-size-background-worker": "1048576",
 }
 
 BASE_BOOT_MIMALLOC = {
@@ -341,87 +396,30 @@ BASE_BOOT_MIMALLOC = {
     "memorysetup-mimalloc-purge-decommits": "0",
 }
 
+BASE_BOOT_MIMALLOC_LOWCPU = {
+    **BASE_BOOT_MIMALLOC,
+    "job-worker-count": "8",
+    "background-job-worker-count": "4",
+}
+
 PROFILES = {
-    "balanced": {
-        "description": "v0.0.2 均衡优化档（零闪退稳妥）：全分配器 64 MB 扩容 + 256 桶块 + 8 GiB 全相机流送 + 6 ms/64 MB 上传 + 地形覆写柔化",
-        "boot_config": BASE_BOOT_DYNAMIC,
+    "performance": {
+        "description": "v0.0.4 性能档（极速低耗）：无锁 mimalloc + 全分配器与子线程临时区扩容 + 精简线程池(Job 8 / BG 4) + 轻量流送与地形",
+        "boot_config": BASE_BOOT_MIMALLOC_LOWCPU,
         "ultra": {
-            "anisotropicTextures": 2,
-            "lodBias": 1.15,
-            "streamingMipmapsAddAllCameras": 1,
-            "streamingMipmapsMemoryBudget": 8192.0,
-            "streamingMipmapsRenderersPerFrame": 512,
-            "streamingMipmapsMaxLevelReduction": 1,
-            "streamingMipmapsMaxFileIORequests": 1024,
-            "asyncUploadTimeSlice": 6,
-            "asyncUploadBufferSize": 64,
-            "terrainQualityOverrides": 255,
-            "terrainDetailDistance": 160.0,
-            "terrainBillboardStart": 150.0,
-            "terrainFadeLength": 25.0,
-        },
-        "medium": {
             "anisotropicTextures": 2,
             "lodBias": 1.0,
             "streamingMipmapsAddAllCameras": 1,
-            "streamingMipmapsMemoryBudget": 6144.0,
+            "streamingMipmapsMemoryBudget": 8192.0,
             "streamingMipmapsRenderersPerFrame": 384,
             "streamingMipmapsMaxLevelReduction": 1,
             "streamingMipmapsMaxFileIORequests": 1024,
             "asyncUploadTimeSlice": 6,
             "asyncUploadBufferSize": 64,
             "terrainQualityOverrides": 255,
-            "terrainDetailDistance": 120.0,
+            "terrainDetailDistance": 100.0,
             "terrainBillboardStart": 100.0,
             "terrainFadeLength": 20.0,
-        },
-    },
-    "mimalloc": {
-        "description": "v0.0.2 Mimalloc 极速档（强烈推荐）：Microsoft 无锁 mimalloc（purge-delay=-1 + purge-decommits=0 彻底消除高频回收抖动）+ 全分配器扩容 + 8 GiB 全相机流送",
-        "boot_config": BASE_BOOT_MIMALLOC,
-        "ultra": {
-            "anisotropicTextures": 2,
-            "lodBias": 1.15,
-            "streamingMipmapsAddAllCameras": 1,
-            "streamingMipmapsMemoryBudget": 8192.0,
-            "streamingMipmapsRenderersPerFrame": 512,
-            "streamingMipmapsMaxLevelReduction": 1,
-            "streamingMipmapsMaxFileIORequests": 1024,
-            "asyncUploadTimeSlice": 6,
-            "asyncUploadBufferSize": 64,
-            "terrainQualityOverrides": 255,
-            "terrainDetailDistance": 160.0,
-            "terrainBillboardStart": 150.0,
-            "terrainFadeLength": 25.0,
-        },
-        "medium": {
-            "anisotropicTextures": 2,
-            "lodBias": 1.0,
-            "streamingMipmapsAddAllCameras": 1,
-            "streamingMipmapsMemoryBudget": 6144.0,
-            "streamingMipmapsRenderersPerFrame": 384,
-            "streamingMipmapsMaxLevelReduction": 1,
-            "streamingMipmapsMaxFileIORequests": 1024,
-            "asyncUploadTimeSlice": 6,
-            "asyncUploadBufferSize": 64,
-            "terrainQualityOverrides": 255,
-            "terrainDetailDistance": 120.0,
-            "terrainBillboardStart": 100.0,
-            "terrainFadeLength": 20.0,
-        },
-    },
-    "fps_max": {
-        "description": "帧率优先档沿用场景地形设置和原版 2 ms 上传预算，使用 64 MB 上传缓冲区",
-        "boot_config": BASE_BOOT_DYNAMIC,
-        "ultra": {
-            "anisotropicTextures": 2,
-            "lodBias": 1.0,
-            "streamingMipmapsAddAllCameras": 1,
-            "streamingMipmapsMemoryBudget": 8192.0,
-            "streamingMipmapsRenderersPerFrame": 768,
-            "streamingMipmapsMaxLevelReduction": 1,
-            "streamingMipmapsMaxFileIORequests": 1024,
-            "asyncUploadBufferSize": 64,
         },
         "medium": {
             "anisotropicTextures": 2,
@@ -431,12 +429,51 @@ PROFILES = {
             "streamingMipmapsRenderersPerFrame": 256,
             "streamingMipmapsMaxLevelReduction": 1,
             "streamingMipmapsMaxFileIORequests": 1024,
+            "asyncUploadTimeSlice": 6,
             "asyncUploadBufferSize": 64,
+            "terrainQualityOverrides": 255,
+            "terrainDetailDistance": 90.0,
+            "terrainBillboardStart": 80.0,
+            "terrainFadeLength": 15.0,
         },
     },
-    "max_distance": {
-        "description": "v0.0.2 极致视距档（16 GB 显存）：10 GiB 全相机流送 + 8 ms/128 MB 上传 + 全分配器扩容 + 地形覆写与 30m 过渡",
-        "boot_config": BASE_BOOT_DYNAMIC,
+    "balanced": {
+        "description": "v0.0.4 平衡档（默认推荐）：无锁 mimalloc + 全分配器与子线程临时区扩容 + 精简线程池(Job 8 / BG 4) + 8 GiB 高清流送与地形柔化",
+        "boot_config": BASE_BOOT_MIMALLOC_LOWCPU,
+        "ultra": {
+            "anisotropicTextures": 2,
+            "lodBias": 1.15,
+            "streamingMipmapsAddAllCameras": 1,
+            "streamingMipmapsMemoryBudget": 8192.0,
+            "streamingMipmapsRenderersPerFrame": 512,
+            "streamingMipmapsMaxLevelReduction": 1,
+            "streamingMipmapsMaxFileIORequests": 1024,
+            "asyncUploadTimeSlice": 6,
+            "asyncUploadBufferSize": 64,
+            "terrainQualityOverrides": 255,
+            "terrainDetailDistance": 160.0,
+            "terrainBillboardStart": 150.0,
+            "terrainFadeLength": 25.0,
+        },
+        "medium": {
+            "anisotropicTextures": 2,
+            "lodBias": 1.0,
+            "streamingMipmapsAddAllCameras": 1,
+            "streamingMipmapsMemoryBudget": 6144.0,
+            "streamingMipmapsRenderersPerFrame": 384,
+            "streamingMipmapsMaxLevelReduction": 1,
+            "streamingMipmapsMaxFileIORequests": 1024,
+            "asyncUploadTimeSlice": 6,
+            "asyncUploadBufferSize": 64,
+            "terrainQualityOverrides": 255,
+            "terrainDetailDistance": 120.0,
+            "terrainBillboardStart": 100.0,
+            "terrainFadeLength": 20.0,
+        },
+    },
+    "quality": {
+        "description": "v0.0.4 质量档（16 GB 显存高配）：无锁 mimalloc + 全分配器与子线程临时区扩容 + 10 GiB 流送预算 + 8 ms/128 MB 上传 + 极致视距地形",
+        "boot_config": BASE_BOOT_MIMALLOC,
         "ultra": {
             "anisotropicTextures": 2,
             "lodBias": 1.5,
@@ -486,6 +523,13 @@ MOD_ONLY_BOOT_KEYS = {
     "memorysetup-job-temp-allocator-block-size",
     "memorysetup-job-temp-allocator-block-size-background",
     "memorysetup-temp-allocator-size-preload-manager",
+    "memorysetup-temp-allocator-size-job-worker",
+    "memorysetup-temp-allocator-size-gfx",
+    "memorysetup-temp-allocator-size-background-worker",
+    "job-worker-count",
+    "background-job-worker-count",
+    "gc-helper-count",
+    "job-system-wait-spin-time-ns",
 }
 
 
@@ -501,6 +545,36 @@ def sha256_file(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
+def canonical_path(path: pathlib.Path) -> str:
+    return os.path.normcase(os.path.realpath(os.path.abspath(str(path))))
+
+
+def game_root_identity(path: pathlib.Path) -> str:
+    return hashlib.sha256(canonical_path(path).encode("utf-8")).hexdigest()[:32]
+
+
+def paths_overlap(path_a: pathlib.Path, path_b: pathlib.Path) -> bool:
+    a = canonical_path(path_a)
+    b = canonical_path(path_b)
+    try:
+        common = os.path.commonpath([a, b])
+    except ValueError:
+        return False
+    return common == a or common == b
+
+
+def get_file_readonly(path: pathlib.Path) -> bool:
+    if os.name != "nt":
+        return not bool(os.stat(path).st_mode & stat.S_IWUSR)
+    k32 = ctypes.windll.kernel32
+    k32.GetFileAttributesW.argtypes = [wt.LPCWSTR]
+    k32.GetFileAttributesW.restype = wt.DWORD
+    attrs = k32.GetFileAttributesW(str(path))
+    if attrs == 0xFFFFFFFF:
+        raise ctypes.WinError()
+    return bool(attrs & FILE_ATTRIBUTE_READONLY)
+
+
 def set_file_readonly(path: pathlib.Path, readonly: bool) -> None:
     if os.name != "nt":
         os.chmod(path, 0o444 if readonly else 0o644)
@@ -512,10 +586,54 @@ def set_file_readonly(path: pathlib.Path, readonly: bool) -> None:
     k32.SetFileAttributesW.restype = wt.BOOL
     attrs = k32.GetFileAttributesW(str(path))
     if attrs == 0xFFFFFFFF:
-        return
+        raise ctypes.WinError()
     new_attrs = (attrs | FILE_ATTRIBUTE_READONLY) if readonly else (attrs & ~FILE_ATTRIBUTE_READONLY)
     if new_attrs != attrs:
-        k32.SetFileAttributesW(str(path), new_attrs)
+        if not k32.SetFileAttributesW(str(path), new_attrs):
+            raise ctypes.WinError()
+
+
+def inspect_target_file(path: pathlib.Path) -> dict:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return {"exists": False, "bytes": None, "sha256": None, "readonly": None, "size": None, "mtime_ns": None}
+    except OSError as exc:
+        raise RuntimeError(f"读取目标文件状态失败: {path}: {exc}")
+    if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+        raise RuntimeError(f"目标文件是重解析点/联接，拒绝操作: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"目标路径不是普通文件: {path}")
+    try:
+        payload = path.read_bytes()
+        readonly = get_file_readonly(path)
+    except OSError as exc:
+        raise RuntimeError(f"读取目标文件失败: {path}: {exc}")
+    return {
+        "exists": True,
+        "bytes": payload,
+        "sha256": sha256_bytes(payload),
+        "readonly": readonly,
+        "size": len(payload),
+        "mtime_ns": st.st_mtime_ns,
+    }
+
+
+def expected_target_matches(boot_dst: pathlib.Path, ggm_dst: pathlib.Path, expected: dict) -> None:
+    for label, path, key in (
+        ("boot.config", boot_dst, "boot"),
+        ("globalgamemanagers", ggm_dst, "ggm"),
+    ):
+        actual = inspect_target_file(path)
+        exp = expected[key]
+        if actual["exists"] != bool(exp["exists"]):
+            raise RuntimeError(
+                f"{label} 在分类/校验后发生存在性变化（预期存在={exp['exists']}，实际={actual['exists']}），已中止。"
+            )
+        if actual["exists"] and actual["sha256"] != exp["sha256"]:
+            raise RuntimeError(
+                f"{label} 在分类/校验后已被外部修改（SHA-256 不一致），为防止覆盖新版本，已中止。"
+            )
 
 
 def atomic_write_bytes(dst: pathlib.Path, data: bytes) -> None:
@@ -557,8 +675,11 @@ def safe_load_json(path: pathlib.Path) -> tuple[dict | None, str | None]:
 
 @contextmanager
 def operation_lock():
-    MOD_DIR.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_RDWR)
+    lock_dir = pathlib.Path(tempfile.gettempdir()) / "AzurOptMod_locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    # Bind the mutex to the canonical game installation, not to a copy of this tool.
+    lock_path = lock_dir / f"{game_root_identity(GAME_ROOT)}.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
     locked = False
     try:
         try:
@@ -621,14 +742,17 @@ def parse_ggm_header(data: bytes) -> dict:
     if m_version != 22:
         raise RuntimeError(f"globalgamemanagers 格式版本不受支持 (version={m_version}，预期 22)。")
     endian = data[16]
-    if endian not in (0, 1):
-        raise RuntimeError(f"globalgamemanagers 字节序标志异常 (endian={endian})。")
-    _meta_sz, m_file_size, m_data_offset, _unk = struct.unpack_from(">IQQQ", data, 20)
+    if endian != 0:
+        raise RuntimeError(f"globalgamemanagers 为大端格式 (endian={endian})，本工具仅支持小端客户端。")
+    meta_size, m_file_size, m_data_offset, _unk = struct.unpack_from(">IQQQ", data, 20)
     if m_file_size != len(data):
         raise RuntimeError(
             f"globalgamemanagers 文件长度与文件头声明不一致 (实际={len(data)} B，头声明={m_file_size} B)，文件可能被截断或损坏。"
         )
-    if m_data_offset >= m_file_size:
+    if meta_size < 64 or meta_size > m_file_size:
+        raise RuntimeError(f"globalgamemanagers 元数据尺寸异常 (metadata_size={meta_size})。")
+    metadata_end = 48 + meta_size
+    if metadata_end > m_data_offset or m_data_offset > m_file_size:
         raise RuntimeError("globalgamemanagers 数据偏移超出文件范围。")
     try:
         ver_end = data.index(b"\x00", 48, min(len(data), 128))
@@ -638,30 +762,36 @@ def parse_ggm_header(data: bytes) -> dict:
     if not unity_ver.startswith("2022.3."):
         raise RuntimeError(f"globalgamemanagers Unity 版本不匹配 ({unity_ver}，预期 2022.3.x)。")
 
-    bo = "<" if endian == 0 else ">"
+    bo = "<"
     pos = ver_end + 1 + 4
-    if pos >= len(data):
+    if pos + 4 > metadata_end:
         raise RuntimeError("globalgamemanagers 元数据截断。")
     enable_type_tree = data[pos]
     pos += 1
     if enable_type_tree != 0:
         raise RuntimeError("globalgamemanagers 包含意外的 TypeTree，暂不支持自动解析。")
 
+    if pos + 4 > metadata_end:
+        raise RuntimeError("globalgamemanagers 类型表数量截断。")
     type_count = struct.unpack_from(bo + "i", data, pos)[0]
     pos += 4
     if type_count <= 0 or type_count > 10000:
         raise RuntimeError(f"globalgamemanagers 类型表数量异常 ({type_count})。")
     types: list[int] = []
     for _ in range(type_count):
+        if pos + 7 > metadata_end:
+            raise RuntimeError("globalgamemanagers 类型表越界。")
         cid = struct.unpack_from(bo + "i", data, pos)[0]
         pos += 7
         if cid == 114:
             pos += 16
         pos += 16
-        if pos > len(data):
+        if pos > metadata_end:
             raise RuntimeError("globalgamemanagers 类型表越界。")
         types.append(cid)
 
+    if pos + 4 > metadata_end:
+        raise RuntimeError("globalgamemanagers 对象表数量截断。")
     obj_count = struct.unpack_from(bo + "i", data, pos)[0]
     pos += 4
     if obj_count <= 0 or obj_count > 100000:
@@ -669,7 +799,7 @@ def parse_ggm_header(data: bytes) -> dict:
     qs_matches: list[tuple[int, int, int]] = []
     for _ in range(obj_count):
         pos = (pos + 3) & ~3
-        if pos + 24 > len(data):
+        if pos + 24 > metadata_end:
             raise RuntimeError("globalgamemanagers 对象表越界。")
         path_id = struct.unpack_from(bo + "q", data, pos)[0]
         byte_start = struct.unpack_from(bo + "Q", data, pos + 8)[0]
@@ -678,8 +808,21 @@ def parse_ggm_header(data: bytes) -> dict:
         pos += 24
         if not (0 <= type_id < len(types)):
             raise RuntimeError("globalgamemanagers 对象 type_id 越界。")
+        if byte_start > m_file_size - m_data_offset:
+            raise RuntimeError(
+                f"globalgamemanagers 对象数据偏移越界 (path_id={path_id}, byte_start={byte_start})。"
+            )
+        abs_offset = m_data_offset + byte_start
+        if abs_offset < m_data_offset or abs_offset > m_file_size:
+            raise RuntimeError(
+                f"globalgamemanagers 对象数据偏移越界 (path_id={path_id}, absolute={abs_offset})。"
+            )
+        if byte_size > m_file_size - abs_offset:
+            raise RuntimeError(
+                f"globalgamemanagers 对象数据长度越界 (path_id={path_id}, offset={abs_offset}, size={byte_size})。"
+            )
         if types[type_id] == QS_CLASS_ID:
-            qs_matches.append((path_id, m_data_offset + byte_start, byte_size))
+            qs_matches.append((path_id, abs_offset, byte_size))
 
     if len(qs_matches) != 1:
         raise RuntimeError(f"globalgamemanagers 中 QualitySettings(ClassID 47) 数量异常 ({len(qs_matches)})。")
@@ -691,6 +834,9 @@ def parse_ggm_header(data: bytes) -> dict:
     return {
         "unity_version": unity_ver,
         "file_size": m_file_size,
+        "metadata_size": meta_size,
+        "metadata_end": metadata_end,
+        "data_offset": m_data_offset,
         "qs_path_id": path_id,
         "qs_offset": qs_off,
         "qs_size": qs_sz,
@@ -729,6 +875,7 @@ def verify_original_values(data: bytes) -> dict:
             raise RuntimeError(
                 f"原版字段校验失败 {name}: Ultra={val_u} (预期 {exp_u}), Medium={val_m} (预期 {exp_m})。"
             )
+    validate_quality_bytes(data)
     return hdr
 
 
@@ -759,25 +906,152 @@ def load_and_verify_backup() -> tuple[dict, bytes, bytes] | None:
         if key not in meta or not isinstance(meta[key], dict) or "sha256" not in meta[key] or "size" not in meta[key]:
             raise RuntimeError(f"原版备份清单缺少 {key} 的 sha256/size 字段。")
 
-    boot_bytes = boot_bak.read_bytes()
-    ggm_bytes = ggm_bak.read_bytes()
+    try:
+        boot_bytes = boot_bak.read_bytes()
+        ggm_bytes = ggm_bak.read_bytes()
+    except OSError as exc:
+        raise RuntimeError(f"读取原版备份文件失败: {exc}")
     if len(boot_bytes) != meta["boot.config"]["size"] or sha256_bytes(boot_bytes) != meta["boot.config"]["sha256"]:
         raise RuntimeError("原版备份 boot.config.orig 校验失败（大小或 SHA-256 与清单不符），已中止操作。")
     if len(ggm_bytes) != meta["globalgamemanagers"]["size"] or sha256_bytes(ggm_bytes) != meta["globalgamemanagers"]["sha256"]:
         raise RuntimeError("原版备份 globalgamemanagers.orig 校验失败（大小或 SHA-256 与清单不符），已中止操作。")
+    verify_stock_boot_config(boot_bytes)
     verify_original_values(ggm_bytes)
     return meta, boot_bytes, ggm_bytes
 
 
-def create_backup_atomic(boot_src: pathlib.Path, ggm_src: pathlib.Path) -> tuple[dict, bytes, bytes]:
+def _remove_own_staging_dir(path: pathlib.Path) -> None:
+    if not path.exists():
+        return
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            fp = pathlib.Path(root) / name
+            try:
+                set_file_readonly(fp, False)
+            except OSError:
+                pass
+    try:
+        shutil.rmtree(path)
+    except OSError:
+        pass
+
+
+def _prepare_backup_staging(boot_bytes: bytes, ggm_bytes: bytes, meta: dict) -> pathlib.Path:
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    stage = BACKUP_DIR / f".backup_staging_{os.getpid()}_{time.time_ns()}"
+    stage.mkdir(parents=False, exist_ok=False)
+    try:
+        boot_sha = meta["boot.config"]["sha256"]
+        ggm_sha = meta["globalgamemanagers"]["sha256"]
+        atomic_write_bytes(stage / "boot.config.orig", boot_bytes)
+        atomic_write_bytes(stage / "globalgamemanagers.orig", ggm_bytes)
+        if sha256_file(stage / "boot.config.orig") != boot_sha:
+            raise RuntimeError("备份暂存 boot.config.orig 校验失败。")
+        if sha256_file(stage / "globalgamemanagers.orig") != ggm_sha:
+            raise RuntimeError("备份暂存 globalgamemanagers.orig 校验失败。")
+        set_file_readonly(stage / "boot.config.orig", True)
+        set_file_readonly(stage / "globalgamemanagers.orig", True)
+        atomic_write_json(stage / "backup_meta.json", meta)
+        check_meta, check_err = safe_load_json(stage / "backup_meta.json")
+        if check_err or check_meta != meta:
+            raise RuntimeError(f"备份暂存清单校验失败: {check_err or '内容不一致'}")
+        return stage
+    except Exception:
+        _remove_own_staging_dir(stage)
+        raise
+
+
+def _publish_backup_staging(stage: pathlib.Path) -> None:
+    meta_path = BACKUP_DIR / "backup_meta.json"
+    boot_bak = BACKUP_DIR / "boot.config.orig"
+    ggm_bak = BACKUP_DIR / "globalgamemanagers.orig"
+    for dst in (boot_bak, ggm_bak, meta_path):
+        if dst.exists():
+            try:
+                set_file_readonly(dst, False)
+            except OSError as exc:
+                raise RuntimeError(f"无法解除旧备份只读属性: {dst}: {exc}")
+    os.replace(stage / "boot.config.orig", boot_bak)
+    os.replace(stage / "globalgamemanagers.orig", ggm_bak)
+    # backup_meta.json is the publication marker and is always replaced last.
+    os.replace(stage / "backup_meta.json", meta_path)
+    stage.rmdir()
+
+
+def archive_existing_backup(meta: dict) -> pathlib.Path:
+    loaded = load_and_verify_backup()
+    if loaded is None:
+        raise RuntimeError("当前没有可归档的原版备份集。")
+    loaded_meta, _boot_bytes, _ggm_bytes = loaded
+    if (
+        loaded_meta.get("boot.config", {}).get("sha256") != meta.get("boot.config", {}).get("sha256")
+        or loaded_meta.get("globalgamemanagers", {}).get("sha256") != meta.get("globalgamemanagers", {}).get("sha256")
+    ):
+        raise RuntimeError("归档前发现当前备份基线已变化，已中止。")
+
+    guid = re.sub(r"[^0-9A-Za-z_.-]+", "_", str(meta.get("build_guid") or "unknown"))[:12]
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    arch = BACKUP_DIR / f"archive_{stamp}_{guid}"
+    serial = 1
+    while arch.exists():
+        arch = BACKUP_DIR / f"archive_{stamp}_{guid}_{serial}"
+        serial += 1
+
+    stage = BACKUP_DIR / f".archive_staging_{os.getpid()}_{time.time_ns()}"
+    stage.mkdir(parents=False, exist_ok=False)
+    try:
+        for fn in ("boot.config.orig", "globalgamemanagers.orig"):
+            src = BACKUP_DIR / fn
+            dst = stage / fn
+            shutil.copy2(src, dst)
+            expected_sha = meta[
+                "boot.config" if fn == "boot.config.orig" else "globalgamemanagers"
+            ]["sha256"]
+            if sha256_file(dst) != expected_sha:
+                raise RuntimeError(f"归档副本校验失败: {fn}")
+            set_file_readonly(dst, True)
+        shutil.copy2(BACKUP_DIR / "backup_meta.json", stage / "backup_meta.json")
+        stage_meta, stage_err = safe_load_json(stage / "backup_meta.json")
+        if stage_err or stage_meta != loaded_meta:
+            raise RuntimeError(f"归档备份清单校验失败: {stage_err or '内容不一致'}")
+        os.rename(stage, arch)
+    except Exception:
+        _remove_own_staging_dir(stage)
+        raise
+    return arch
+
+
+def _restore_active_backup_from_archive(archive: pathlib.Path) -> None:
+    boot_bytes = (archive / "boot.config.orig").read_bytes()
+    ggm_bytes = (archive / "globalgamemanagers.orig").read_bytes()
+    meta_bytes = (archive / "backup_meta.json").read_bytes()
+    meta, err = safe_load_json(archive / "backup_meta.json")
+    if err or meta is None:
+        raise RuntimeError(f"恢复旧备份时归档清单损坏: {err}")
+    if sha256_bytes(boot_bytes) != meta["boot.config"]["sha256"] or sha256_bytes(ggm_bytes) != meta["globalgamemanagers"]["sha256"]:
+        raise RuntimeError("恢复旧备份时归档文件校验失败。")
+    atomic_write_bytes(BACKUP_DIR / "boot.config.orig", boot_bytes)
+    atomic_write_bytes(BACKUP_DIR / "globalgamemanagers.orig", ggm_bytes)
+    set_file_readonly(BACKUP_DIR / "boot.config.orig", True)
+    set_file_readonly(BACKUP_DIR / "globalgamemanagers.orig", True)
+    atomic_write_bytes(BACKUP_DIR / "backup_meta.json", meta_bytes)
+
+
+def create_backup_atomic(
+    boot_src: pathlib.Path,
+    ggm_src: pathlib.Path,
+    archive_existing_meta: dict | None = None,
+) -> tuple[dict, bytes, bytes]:
     if not boot_src.exists() or not ggm_src.exists():
         raise RuntimeError("游戏目标文件缺失，无法创建原版备份。")
-    boot_bytes = boot_src.read_bytes()
-    ggm_bytes = ggm_src.read_bytes()
+    try:
+        boot_bytes = boot_src.read_bytes()
+        ggm_bytes = ggm_src.read_bytes()
+    except OSError as exc:
+        raise RuntimeError(f"读取游戏文件以创建备份失败: {exc}")
     boot_kv = verify_stock_boot_config(boot_bytes)
     ggm_hdr = verify_original_values(ggm_bytes)
 
-    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     meta_path = BACKUP_DIR / "backup_meta.json"
     boot_bak = BACKUP_DIR / "boot.config.orig"
     ggm_bak = BACKUP_DIR / "globalgamemanagers.orig"
@@ -791,30 +1065,41 @@ def create_backup_atomic(boot_src: pathlib.Path, ggm_src: pathlib.Path) -> tuple
         "unity_version": ggm_hdr["unity_version"],
         "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
     }
-    atomic_write_bytes(boot_bak, boot_bytes)
-    atomic_write_bytes(ggm_bak, ggm_bytes)
-    if sha256_file(boot_bak) != boot_sha or sha256_file(ggm_bak) != ggm_sha:
-        raise RuntimeError("写入原版备份后校验失败。")
-    set_file_readonly(boot_bak, True)
-    set_file_readonly(ggm_bak, True)
-    atomic_write_json(meta_path, meta)
+    active_present = [p for p in (meta_path, boot_bak, ggm_bak) if p.exists()]
+    if active_present and archive_existing_meta is None:
+        raise RuntimeError(
+            f"备份集已存在或不完整，拒绝覆盖: {', '.join(p.name for p in active_present)}。"
+        )
+    stage = _prepare_backup_staging(boot_bytes, ggm_bytes, meta)
+    archive: pathlib.Path | None = None
+    had_active_set = bool(active_present)
+    try:
+        if active_present:
+            archive = archive_existing_backup(archive_existing_meta or {})
+        _publish_backup_staging(stage)
+    except Exception:
+        if stage.exists():
+            _remove_own_staging_dir(stage)
+        if had_active_set and archive is not None:
+            try:
+                _restore_active_backup_from_archive(archive)
+            except Exception as restore_exc:
+                raise RuntimeError(
+                    f"新备份发布失败，且旧基线自动恢复失败；旧基线仍完整保存在 {archive}: {restore_exc}"
+                )
+        elif not had_active_set:
+            for dst in (boot_bak, ggm_bak, meta_path):
+                if dst.exists():
+                    try:
+                        set_file_readonly(dst, False)
+                        dst.unlink()
+                    except OSError:
+                        pass
+        raise
+    if archive is not None:
+        print(f"[Backup] 已将旧版本备份完整归档至: {archive}")
     print("[Backup] 已创建原版只读备份至:", BACKUP_DIR)
     return meta, boot_bytes, ggm_bytes
-
-
-def archive_existing_backup(meta: dict) -> pathlib.Path:
-    guid = str(meta.get("build_guid") or "unknown")[:12]
-    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    arch = BACKUP_DIR / f"archive_{stamp}_{guid}"
-    arch.mkdir(parents=True, exist_ok=True)
-    for fn in ("boot.config.orig", "globalgamemanagers.orig", "backup_meta.json"):
-        src = BACKUP_DIR / fn
-        if src.exists():
-            set_file_readonly(src, False)
-            shutil.move(str(src), str(arch / fn))
-            if fn.endswith(".orig"):
-                set_file_readonly(arch / fn, True)
-    return arch
 
 
 def patch_boot_config_bytes(orig_bytes: bytes, overrides: dict[str, str]) -> bytes:
@@ -867,6 +1152,8 @@ def patch_boot_config(orig_text: str, overrides: dict) -> str:
 
 def patch_ggm(orig_bytes: bytes, ultra_cfg: dict, medium_cfg: dict) -> bytes:
     verify_original_values(orig_bytes)
+    for name, value in {**ultra_cfg, **medium_cfg}.items():
+        validate_quality_value(name, value)
     buf = bytearray(orig_bytes)
     for name, rel_off, fmt, _, _ in QUALITY_FIELDS:
         if name in ultra_cfg:
@@ -875,6 +1162,8 @@ def patch_ggm(orig_bytes: bytes, ultra_cfg: dict, medium_cfg: dict) -> bytes:
             struct.pack_into(fmt, buf, MEDIUM_BASE + rel_off, medium_cfg[name])
     if len(buf) != len(orig_bytes):
         raise RuntimeError("globalgamemanagers 补丁后字节长度变化，已中止！")
+    verify_ggm_structure(buf)
+    validate_quality_bytes(buf)
     return bytes(buf)
 
 
@@ -900,25 +1189,16 @@ def classify_live_files(
     orig_boot_kv, _ = parse_boot_config_kv(orig_boot_bytes)
     orig_guid = orig_boot_kv.get("build-guid", "")
 
-    if not boot_dst.exists() or not ggm_dst.exists():
-        return {
-            "overall": "missing",
-            "matched_profile": None,
-            "boot_status": "missing" if not boot_dst.exists() else "present",
-            "ggm_status": "missing" if not ggm_dst.exists() else "present",
-            "safe_to_overwrite": False,
-            "live_boot_sha": None,
-            "live_ggm_sha": None,
-            "orig_guid": orig_guid,
-            "live_guid": None,
-        }
-
-    live_boot_bytes = boot_dst.read_bytes()
-    live_ggm_bytes = ggm_dst.read_bytes()
-    live_boot_sha = sha256_bytes(live_boot_bytes)
-    live_ggm_sha = sha256_bytes(live_ggm_bytes)
-    live_boot_kv, _ = parse_boot_config_kv(live_boot_bytes)
-    live_guid = live_boot_kv.get("build-guid", "")
+    boot_live = inspect_target_file(boot_dst)
+    ggm_live = inspect_target_file(ggm_dst)
+    live_boot_bytes = boot_live["bytes"]
+    live_ggm_bytes = ggm_live["bytes"]
+    live_boot_sha = boot_live["sha256"]
+    live_ggm_sha = ggm_live["sha256"]
+    live_guid = None
+    if live_boot_bytes is not None:
+        live_boot_kv, _ = parse_boot_config_kv(live_boot_bytes)
+        live_guid = live_boot_kv.get("build-guid", "")
 
     profile_boot_shas: dict[str, str] = {}
     profile_ggm_shas: dict[str, str] = {}
@@ -936,7 +1216,9 @@ def classify_live_files(
     boot_matches_profiles = [p for p, h in profile_boot_shas.items() if h == live_boot_sha]
     ggm_matches_profiles = [p for p, h in profile_ggm_shas.items() if h == live_ggm_sha]
 
-    if live_boot_sha == orig_boot_sha:
+    if not boot_live["exists"]:
+        boot_status = "missing"
+    elif live_boot_sha == orig_boot_sha:
         boot_status = "stock"
     elif boot_matches_profiles:
         boot_status = "profile:" + "/".join(boot_matches_profiles)
@@ -945,7 +1227,9 @@ def classify_live_files(
     else:
         boot_status = "unknown"
 
-    if live_ggm_sha == orig_ggm_sha:
+    if not ggm_live["exists"]:
+        ggm_status = "missing"
+    elif live_ggm_sha == orig_ggm_sha:
         ggm_status = "stock"
     elif ggm_matches_profiles:
         ggm_status = "profile:" + "/".join(ggm_matches_profiles)
@@ -959,12 +1243,14 @@ def classify_live_files(
         ggm_status = "unknown"
 
     exact_both_profiles = [p for p in PROFILES if p in boot_matches_profiles and p in ggm_matches_profiles]
-    if boot_status == "stock" and ggm_status == "stock":
+    if boot_status == "unknown" or ggm_status == "unknown":
+        overall = "unknown"
+    elif boot_status == "missing" or ggm_status == "missing":
+        overall = "missing"
+    elif boot_status == "stock" and ggm_status == "stock":
         overall = "stock"
     elif exact_both_profiles:
         overall = f"profile:{exact_both_profiles[0]}"
-    elif boot_status == "unknown" or ggm_status == "unknown":
-        overall = "unknown"
     elif boot_status == "legacy_mod" or ggm_status == "legacy_mod":
         overall = "legacy_mod"
     else:
@@ -978,38 +1264,170 @@ def classify_live_files(
         "safe_to_overwrite": boot_status != "unknown" and ggm_status != "unknown",
         "live_boot_sha": live_boot_sha,
         "live_ggm_sha": live_ggm_sha,
+        "live_boot_exists": boot_live["exists"],
+        "live_ggm_exists": ggm_live["exists"],
+        "live_boot_readonly": boot_live["readonly"],
+        "live_ggm_readonly": ggm_live["readonly"],
         "orig_guid": orig_guid,
         "live_guid": live_guid,
     }
 
 
+def _txn_file_kind(actual: dict, pre_exists: bool, pre_sha: str | None, target_sha: str | None) -> str:
+    if actual["exists"] == pre_exists and (not pre_exists or actual["sha256"] == pre_sha):
+        return "before"
+    if actual["exists"] and target_sha and actual["sha256"] == target_sha:
+        return "after"
+    return "other"
+
+
+def _state_json_matches(raw: bytes | None, obj: object) -> bool:
+    if raw is None or not isinstance(obj, dict):
+        return False
+    try:
+        return json.loads(raw.decode("utf-8")) == obj
+    except Exception:
+        return False
+
+
+def _cleanup_txn_files() -> None:
+    TXN_FILE.unlink(missing_ok=True)
+    _remove_own_staging_dir(TXN_ROLLBACK_DIR)
+
+
+def _restore_txn_state(txn: dict, pre_state_bytes: bytes | None) -> None:
+    before_exists = bool(txn.get("state_before_exists"))
+    if before_exists:
+        if pre_state_bytes is None or sha256_bytes(pre_state_bytes) != txn.get("state_before_sha256"):
+            raise RuntimeError("事务前 state.json 回滚副本校验失败。")
+        atomic_write_bytes(STATE_FILE, pre_state_bytes)
+    else:
+        STATE_FILE.unlink(missing_ok=True)
+
+
+def _restore_txn_target(path: pathlib.Path, rb_path: pathlib.Path, pre_exists: bool, pre_sha: str | None, readonly: bool | None) -> None:
+    if pre_exists:
+        if not rb_path.exists():
+            raise RuntimeError(f"事务回滚副本缺失: {rb_path}")
+        pre_bytes = rb_path.read_bytes()
+        if sha256_bytes(pre_bytes) != pre_sha:
+            raise RuntimeError(f"事务回滚副本校验失败: {rb_path}")
+        atomic_write_bytes(path, pre_bytes)
+        set_file_readonly(path, bool(readonly))
+    else:
+        actual = inspect_target_file(path)
+        if actual["exists"]:
+            set_file_readonly(path, False)
+            path.unlink()
+
+
 def recover_unfinished_txn() -> None:
     if not TXN_FILE.exists():
         return
+    running = find_running_game_processes()
+    if running:
+        raise SystemExit(f"检测到游戏正在运行 ({running[0]})，拒绝在游戏运行期间执行事务恢复。")
     txn, err = safe_load_json(TXN_FILE)
     if err or txn is None:
         raise RuntimeError(
-            f"检测到未完成的事务记录 {TXN_FILE.name} 但无法解析 ({err})，请先人工核对游戏文件与备份。"
+            f"检测到未完成的事务记录 {TXN_FILE.name} 但无法解析 ({err})，已保护现场，请人工核对游戏文件与备份。"
         )
-    print("[Txn Recovery] 检测到上次操作异常中断，正在回滚至事务前状态...")
+    raw_root = txn.get("game_root")
+    if not isinstance(raw_root, str) or not raw_root:
+        raise RuntimeError("事务记录缺少 game_root，已保护现场，拒绝盲目回滚。")
+    txn_root = pathlib.Path(raw_root)
+    if canonical_path(txn_root) != canonical_path(GAME_ROOT):
+        raise RuntimeError(
+            f"事务记录属于另一个游戏目录 ({txn_root})，当前目标为 {GAME_ROOT}。"
+            "已拒绝盲目回滚；请切回原目录处理该事务。"
+        )
+    for key in ("target_boot_sha256", "target_ggm_sha256"):
+        if not isinstance(txn.get(key), str) or not txn.get(key):
+            raise RuntimeError(f"事务记录缺少必要字段 {key}，已保护现场。")
+    for exists_key, sha_key in (
+        ("pre_boot_exists", "pre_boot_sha256"),
+        ("pre_ggm_exists", "pre_ggm_sha256"),
+    ):
+        if bool(txn.get(exists_key, True)) and (not isinstance(txn.get(sha_key), str) or not txn.get(sha_key)):
+            raise RuntimeError(f"事务记录缺少必要字段 {sha_key}，已保护现场。")
+
     rb_boot = TXN_ROLLBACK_DIR / "boot.config.pre"
     rb_ggm = TXN_ROLLBACK_DIR / "globalgamemanagers.pre"
-    txn_root = pathlib.Path(txn["game_root"]) if isinstance(txn.get("game_root"), str) and txn.get("game_root") else GAME_ROOT
     boot_dst = txn_root / BOOT_CONFIG_REL
     ggm_dst = txn_root / GGM_REL
-    if rb_boot.exists() and rb_ggm.exists():
-        pre_boot = rb_boot.read_bytes()
-        pre_ggm = rb_ggm.read_bytes()
-        if sha256_bytes(pre_boot) == txn.get("pre_boot_sha256") and sha256_bytes(pre_ggm) == txn.get("pre_ggm_sha256"):
-            atomic_write_bytes(boot_dst, pre_boot)
-            atomic_write_bytes(ggm_dst, pre_ggm)
-            print("[Txn Recovery] 已成功恢复至中断前的两个目标文件。")
-        else:
-            raise RuntimeError("事务回滚副本校验失败，无法自动恢复，请先使用官方启动器校验客户端。")
-    else:
-        raise RuntimeError("事务回滚目录不完整，请先使用官方启动器校验客户端。")
-    TXN_FILE.unlink(missing_ok=True)
-    shutil.rmtree(TXN_ROLLBACK_DIR, ignore_errors=True)
+    actual_boot = inspect_target_file(boot_dst)
+    actual_ggm = inspect_target_file(ggm_dst)
+    pre_boot_exists = bool(txn.get("pre_boot_exists", True))
+    pre_ggm_exists = bool(txn.get("pre_ggm_exists", True))
+    boot_kind = _txn_file_kind(actual_boot, pre_boot_exists, txn["pre_boot_sha256"], txn["target_boot_sha256"])
+    ggm_kind = _txn_file_kind(actual_ggm, pre_ggm_exists, txn["pre_ggm_sha256"], txn["target_ggm_sha256"])
+
+    pre_state_exists = bool(txn.get("state_before_exists", False))
+    pre_state_bytes: bytes | None = None
+    rb_state = TXN_ROLLBACK_DIR / "state.pre.json"
+    if pre_state_exists and rb_state.exists():
+        pre_state_bytes = rb_state.read_bytes()
+    expected_state = txn.get("expected_state") if isinstance(txn.get("expected_state"), dict) else None
+    try:
+        current_state_bytes = STATE_FILE.read_bytes() if STATE_FILE.exists() else None
+    except OSError as exc:
+        raise RuntimeError(f"读取 state.json 失败，事务现场保持不动: {exc}")
+    state_kind = "other"
+    if current_state_bytes is None:
+        state_kind = "before" if not pre_state_exists else "other"
+    elif expected_state is not None and _state_json_matches(current_state_bytes, expected_state):
+        state_kind = "expected"
+    elif pre_state_bytes is not None and current_state_bytes == pre_state_bytes:
+        state_kind = "before"
+
+    if "other" in (boot_kind, ggm_kind):
+        raise RuntimeError(
+            "事务恢复检测到目标文件既不是事务前内容，也不是事务后内容（可能被启动器更新或人工修改）。"
+            "已立即中止并保护现场，绝不写回旧文件。请先核对 .txn.json、.txn_rollback 与官方文件完整性。"
+        )
+    if state_kind == "other":
+        raise RuntimeError(
+            "事务恢复检测到 state.json 内容既不属于事务前状态，也不属于预期事务后状态。"
+            "已中止并保护现场，请人工核对。"
+        )
+
+    if boot_kind == "after" and ggm_kind == "after":
+        if expected_state is not None:
+            expected_state_hashes_ok = (
+                expected_state.get("boot_sha256") == txn["target_boot_sha256"]
+                and expected_state.get("ggm_sha256") == txn["target_ggm_sha256"]
+            )
+            if not expected_state_hashes_ok:
+                raise RuntimeError("事务记录中的预期 state.json 与目标文件哈希不一致，已中止并保护现场。")
+            if state_kind != "expected":
+                atomic_write_json(STATE_FILE, expected_state)
+        set_file_readonly(boot_dst, bool(txn.get("pre_boot_readonly", False)))
+        set_file_readonly(ggm_dst, bool(txn.get("pre_ggm_readonly", False)))
+        _cleanup_txn_files()
+        print("[Txn Recovery] 两个目标文件均已提交，已安全完成状态同步与日志清理。")
+        return
+
+    if boot_kind == "before" and ggm_kind == "before":
+        if state_kind == "expected":
+            _restore_txn_state(txn, pre_state_bytes)
+        if pre_boot_exists:
+            set_file_readonly(boot_dst, bool(txn.get("pre_boot_readonly", False)))
+        if pre_ggm_exists:
+            set_file_readonly(ggm_dst, bool(txn.get("pre_ggm_readonly", False)))
+        _cleanup_txn_files()
+        print("[Txn Recovery] 目标文件仍处于事务前状态，已清理事务记录。")
+        return
+
+    print("[Txn Recovery] 检测到事务只完成了一部分，正在校验回滚副本并恢复事务前状态...")
+    _restore_txn_target(
+        boot_dst, rb_boot, pre_boot_exists, txn["pre_boot_sha256"], txn.get("pre_boot_readonly")
+    )
+    _restore_txn_target(
+        ggm_dst, rb_ggm, pre_ggm_exists, txn["pre_ggm_sha256"], txn.get("pre_ggm_readonly")
+    )
+    _restore_txn_state(txn, pre_state_bytes)
+    _cleanup_txn_files()
+    print("[Txn Recovery] 已成功恢复至中断前的文件与 state.json 状态。")
 
 
 def commit_two_files_transactional(
@@ -1018,26 +1436,61 @@ def commit_two_files_transactional(
     ggm_dst: pathlib.Path,
     new_ggm_bytes: bytes,
     new_state: dict,
+    expected_live: dict,
 ) -> None:
-    pre_boot_bytes = boot_dst.read_bytes()
-    pre_ggm_bytes = ggm_dst.read_bytes()
+    if TXN_FILE.exists():
+        raise RuntimeError("检测到未完成事务，拒绝开始新的文件提交。")
+    _remove_own_staging_dir(TXN_ROLLBACK_DIR)
+    pre_boot = inspect_target_file(boot_dst)
+    pre_ggm = inspect_target_file(ggm_dst)
+    expected_target_matches(boot_dst, ggm_dst, expected_live)
+    pre_boot_bytes = pre_boot["bytes"]
+    pre_ggm_bytes = pre_ggm["bytes"]
     new_boot_sha = sha256_bytes(new_boot_bytes)
     new_ggm_sha = sha256_bytes(new_ggm_bytes)
+    state_before_exists = STATE_FILE.exists()
+    try:
+        state_before_bytes = STATE_FILE.read_bytes() if state_before_exists else None
+    except OSError as exc:
+        raise RuntimeError(f"读取事务前 state.json 失败: {exc}")
 
-    TXN_ROLLBACK_DIR.mkdir(parents=True, exist_ok=True)
+    TXN_ROLLBACK_DIR.mkdir(parents=True, exist_ok=False)
     rb_boot = TXN_ROLLBACK_DIR / "boot.config.pre"
     rb_ggm = TXN_ROLLBACK_DIR / "globalgamemanagers.pre"
-    atomic_write_bytes(rb_boot, pre_boot_bytes)
-    atomic_write_bytes(rb_ggm, pre_ggm_bytes)
+    rb_state = TXN_ROLLBACK_DIR / "state.pre.json"
+    if pre_boot["exists"]:
+        atomic_write_bytes(rb_boot, pre_boot_bytes)
+        if sha256_file(rb_boot) != pre_boot["sha256"]:
+            _cleanup_txn_files()
+            raise RuntimeError("事务前 boot.config 回滚副本校验失败。")
+    if pre_ggm["exists"]:
+        atomic_write_bytes(rb_ggm, pre_ggm_bytes)
+        if sha256_file(rb_ggm) != pre_ggm["sha256"]:
+            _cleanup_txn_files()
+            raise RuntimeError("事务前 globalgamemanagers 回滚副本校验失败。")
+    if state_before_exists and state_before_bytes is not None:
+        atomic_write_bytes(rb_state, state_before_bytes)
+        if sha256_file(rb_state) != sha256_bytes(state_before_bytes):
+            _cleanup_txn_files()
+            raise RuntimeError("事务前 state.json 回滚副本校验失败。")
     atomic_write_json(
         TXN_FILE,
         {
+            "version": 2,
             "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
             "game_root": str(GAME_ROOT),
-            "pre_boot_sha256": sha256_bytes(pre_boot_bytes),
-            "pre_ggm_sha256": sha256_bytes(pre_ggm_bytes),
+            "game_root_id": game_root_identity(GAME_ROOT),
+            "pre_boot_exists": pre_boot["exists"],
+            "pre_boot_sha256": pre_boot["sha256"],
+            "pre_boot_readonly": pre_boot["readonly"],
+            "pre_ggm_exists": pre_ggm["exists"],
+            "pre_ggm_sha256": pre_ggm["sha256"],
+            "pre_ggm_readonly": pre_ggm["readonly"],
             "target_boot_sha256": new_boot_sha,
             "target_ggm_sha256": new_ggm_sha,
+            "state_before_exists": state_before_exists,
+            "state_before_sha256": sha256_bytes(state_before_bytes) if state_before_bytes is not None else None,
+            "expected_state": new_state,
         },
     )
 
@@ -1056,16 +1509,31 @@ def commit_two_files_transactional(
             if sha256_file(tmp_path) != exp_sha:
                 raise RuntimeError(f"暂存文件校验失败: {tmp_path.name}")
 
-        set_file_readonly(boot_dst, False)
+        expected_target_matches(boot_dst, ggm_dst, expected_live)
+        if pre_boot["exists"]:
+            set_file_readonly(boot_dst, False)
         os.replace(boot_tmp, boot_dst)
         replaced_any = True
-        set_file_readonly(ggm_dst, False)
+        expected_single = expected_live["ggm"]
+        actual_ggm = inspect_target_file(ggm_dst)
+        if actual_ggm["exists"] != bool(expected_single["exists"]) or (
+            actual_ggm["exists"] and actual_ggm["sha256"] != expected_single["sha256"]
+        ):
+            raise RuntimeError("globalgamemanagers 在提交过程中被外部修改，已中止并回滚。")
+        if actual_ggm["exists"]:
+            set_file_readonly(ggm_dst, False)
         os.replace(ggm_tmp, ggm_dst)
 
         if sha256_file(boot_dst) != new_boot_sha or sha256_file(ggm_dst) != new_ggm_sha:
             raise RuntimeError("目标文件替换后 SHA-256 校验失败，触发回滚。")
 
+        set_file_readonly(boot_dst, bool(pre_boot["readonly"]) if pre_boot["exists"] else False)
+        set_file_readonly(ggm_dst, bool(pre_ggm["readonly"]) if pre_ggm["exists"] else False)
         atomic_write_json(STATE_FILE, new_state)
+        txn, txn_err = safe_load_json(TXN_FILE)
+        if txn is not None and not txn_err:
+            txn["phase"] = "state_committed"
+            atomic_write_json(TXN_FILE, txn)
     except Exception:
         for p in (boot_tmp, ggm_tmp):
             if p.exists():
@@ -1075,16 +1543,27 @@ def commit_two_files_transactional(
                     pass
         if replaced_any:
             try:
-                atomic_write_bytes(boot_dst, pre_boot_bytes)
-                atomic_write_bytes(ggm_dst, pre_ggm_bytes)
+                _restore_txn_target(
+                    boot_dst, rb_boot, pre_boot["exists"], pre_boot["sha256"], pre_boot["readonly"]
+                )
+                _restore_txn_target(
+                    ggm_dst, rb_ggm, pre_ggm["exists"], pre_ggm["sha256"], pre_ggm["readonly"]
+                )
+                _restore_txn_state(
+                    {
+                        "state_before_exists": state_before_exists,
+                        "state_before_sha256": sha256_bytes(state_before_bytes) if state_before_bytes is not None else None,
+                    },
+                    state_before_bytes,
+                )
             except Exception as rb_exc:
-                raise RuntimeError(f"事务提交失败且回滚失败，请检查 .txn.json: {rb_exc}")
-        TXN_FILE.unlink(missing_ok=True)
-        shutil.rmtree(TXN_ROLLBACK_DIR, ignore_errors=True)
+                raise RuntimeError(
+                    f"事务提交失败且回滚失败，现场已保留在 .txn.json / .txn_rollback: {rb_exc}"
+                )
+        _cleanup_txn_files()
         raise
 
-    TXN_FILE.unlink(missing_ok=True)
-    shutil.rmtree(TXN_ROLLBACK_DIR, ignore_errors=True)
+    _cleanup_txn_files()
 
 
 def cmd_apply(profile_name: str, refresh_backup: bool = False) -> None:
@@ -1095,10 +1574,10 @@ def cmd_apply(profile_name: str, refresh_backup: bool = False) -> None:
     ggm_dst = GAME_ROOT / GGM_REL
 
     with operation_lock():
-        recover_unfinished_txn()
         running = find_running_game_processes()
         if running:
             raise SystemExit(f"检测到游戏正在运行 ({running[0]})，请先退出游戏后再应用 Mod。")
+        recover_unfinished_txn()
 
         backup_loaded = load_and_verify_backup()
         state_data, _ = safe_load_json(STATE_FILE)
@@ -1111,9 +1590,9 @@ def cmd_apply(profile_name: str, refresh_backup: bool = False) -> None:
                 if refresh_backup:
                     verify_stock_boot_config(boot_dst.read_bytes())
                     verify_original_values(ggm_dst.read_bytes())
-                    arch = archive_existing_backup(meta)
-                    print(f"[Backup] 已将旧版本备份归档至: {arch}")
-                    meta, orig_boot_bytes, orig_ggm_bytes = create_backup_atomic(boot_dst, ggm_dst)
+                    meta, orig_boot_bytes, orig_ggm_bytes = create_backup_atomic(
+                        boot_dst, ggm_dst, archive_existing_meta=meta
+                    )
                 else:
                     guid_note = (
                         f"（build-guid 已变更: {cls['orig_guid']} -> {cls['live_guid']}）"
@@ -1127,6 +1606,13 @@ def cmd_apply(profile_name: str, refresh_backup: bool = False) -> None:
                         "若确认这是官方更新后的原版文件，请带 --refresh-backup 参数重新执行 apply 以归档旧备份并建立新基线。"
                     )
 
+        cls = classify_live_files(meta, orig_boot_bytes, orig_ggm_bytes, boot_dst, ggm_dst, state_data)
+        if not cls["live_boot_exists"] or not cls["live_ggm_exists"]:
+            raise SystemExit("游戏配置文件不完整；apply 不会在缺失文件时写入，请先执行 restore 从完整备份修复。")
+        if not cls["safe_to_overwrite"]:
+            raise SystemExit(
+                f"提交前复核发现现场文件不可安全覆盖 [boot={cls['boot_status']}, ggm={cls['ggm_status']}]，已中止。"
+            )
         new_boot_bytes = patch_boot_config_bytes(orig_boot_bytes, prof["boot_config"])
         new_ggm_bytes = patch_ggm(orig_ggm_bytes, prof["ultra"], prof["medium"])
         now_ts = time.time()
@@ -1140,7 +1626,13 @@ def cmd_apply(profile_name: str, refresh_backup: bool = False) -> None:
             "ggm_sha256": sha256_bytes(new_ggm_bytes),
             "orig_meta": meta,
         }
-        commit_two_files_transactional(boot_dst, new_boot_bytes, ggm_dst, new_ggm_bytes, new_state)
+        expected_live = {
+            "boot": {"exists": cls["live_boot_exists"], "sha256": cls["live_boot_sha"]},
+            "ggm": {"exists": cls["live_ggm_exists"], "sha256": cls["live_ggm_sha"]},
+        }
+        commit_two_files_transactional(
+            boot_dst, new_boot_bytes, ggm_dst, new_ggm_bytes, new_state, expected_live
+        )
         print(f"[Apply] 已成功应用预设: {profile_name}")
         print(f"        说明: {prof['description']}")
     cmd_status()
@@ -1150,10 +1642,10 @@ def cmd_restore(force: bool = False) -> None:
     boot_dst = GAME_ROOT / BOOT_CONFIG_REL
     ggm_dst = GAME_ROOT / GGM_REL
     with operation_lock():
-        recover_unfinished_txn()
         running = find_running_game_processes()
         if running:
             raise SystemExit(f"检测到游戏正在运行 ({running[0]})，请先退出游戏后再还原原版。")
+        recover_unfinished_txn()
 
         backup_loaded = load_and_verify_backup()
         if backup_loaded is None:
@@ -1169,6 +1661,8 @@ def cmd_restore(force: bool = False) -> None:
             "game_root": str(GAME_ROOT),
             "restored_at": datetime.datetime.fromtimestamp(now_ts).isoformat(timespec="seconds"),
             "restored_at_ts": now_ts,
+            "boot_sha256": sha256_bytes(orig_boot_bytes),
+            "ggm_sha256": sha256_bytes(orig_ggm_bytes),
             "orig_meta": meta,
         }
         if cls["overall"] == "stock":
@@ -1189,7 +1683,13 @@ def cmd_restore(force: bool = False) -> None:
                 "如确认要强行用旧备份覆盖现场文件，请手动附加 --force 参数执行。"
             )
 
-        commit_two_files_transactional(boot_dst, orig_boot_bytes, ggm_dst, orig_ggm_bytes, restored_state)
+        expected_live = {
+            "boot": {"exists": cls["live_boot_exists"], "sha256": cls["live_boot_sha"]},
+            "ggm": {"exists": cls["live_ggm_exists"], "sha256": cls["live_ggm_sha"]},
+        }
+        commit_two_files_transactional(
+            boot_dst, orig_boot_bytes, ggm_dst, orig_ggm_bytes, restored_state, expected_live
+        )
         print("[Restore] 已按 SHA-256 事务性无损还原原版 boot.config 与 globalgamemanagers。")
 
 
@@ -1218,6 +1718,8 @@ def cmd_status() -> None:
                 live_summary = "已启用（旧版 Mod 输出，与原版备份同基线）"
             elif ov == "partial":
                 live_summary = f"部分覆盖 / 状态不一致 [boot={cls['boot_status']}, ggm={cls['ggm_status']}]"
+            elif ov == "missing":
+                live_summary = f"配置文件缺失 [boot={cls['boot_status']}, ggm={cls['ggm_status']}]，可用 restore 从完整备份重建"
             else:
                 live_summary = f"未知版本 / 外部已修改 [boot={cls['boot_status']}, ggm={cls['ggm_status']}]"
     except Exception as exc:
@@ -1268,6 +1770,13 @@ def cmd_status() -> None:
         "memorysetup-job-temp-allocator-block-size",
         "memorysetup-job-temp-allocator-block-size-background",
         "memorysetup-temp-allocator-size-preload-manager",
+        "memorysetup-temp-allocator-size-job-worker",
+        "memorysetup-temp-allocator-size-gfx",
+        "memorysetup-temp-allocator-size-background-worker",
+        "job-worker-count",
+        "background-job-worker-count",
+        "gc-helper-count",
+        "job-system-wait-spin-time-ns",
     ]
     for k in watch_keys:
         ov = orig_boot.get(k, "<未设置>")
@@ -1445,6 +1954,7 @@ def cmd_verify(log_path: pathlib.Path | None = None) -> int:
 
     expected_profile: str | None = None
     live_overall = "unknown"
+    backup_error: str | None = None
     state_data, _ = safe_load_json(STATE_FILE)
     try:
         backup_loaded = load_and_verify_backup()
@@ -1455,8 +1965,11 @@ def cmd_verify(log_path: pathlib.Path | None = None) -> int:
             )
             live_overall = cls["overall"]
             expected_profile = cls["matched_profile"]
-    except Exception:
-        pass
+        else:
+            backup_error = "未找到原版备份集"
+    except Exception as exc:
+        backup_error = str(exc)
+        print(f"\n[Verify] 原版备份读取/解析异常（无法判定）: {exc}")
 
     ref_ts = None
     if isinstance(state_data, dict):
@@ -1484,20 +1997,32 @@ def cmd_verify(log_path: pathlib.Path | None = None) -> int:
     obs_prefixes = int(m_pref.group(1)) if m_pref else None
 
     mismatches: list[str] = []
+    missing_observations: list[str] = []
     if expected_profile is not None:
         prof_boot = PROFILES[expected_profile]["boot_config"]
         exp_pso = "enabled" if prof_boot.get("d3d11-runtime-async-shader") == "1" else "disabled"
         exp_alloc = prof_boot.get("memorysetup-main-allocator", "dynamic")
-        exp_budget = float(prof_boot.get("d3d11-runtime-async-shader-wait-budget-ms", "5.0"))
+        budget_key = "d3d11-runtime-async-shader-wait-budget-ms"
+        exp_budget = float(prof_boot[budget_key]) if budget_key in prof_boot else None
         exp_pref = len([x for x in prof_boot.get("d3d11-runtime-async-shader-sync-prefixes", "").split(",") if x])
+        if obs_pso is None:
+            missing_observations.append("日志中缺少 D3D11 Shader Runtime Async PSO 实测值")
+        if obs_alloc is None:
+            missing_observations.append("日志中缺少 Player Main Allocator 实测值")
         if obs_pso != exp_pso:
             mismatches.append(f"Async PSO 实测={obs_pso}，预期={exp_pso}")
         if obs_alloc != exp_alloc:
             mismatches.append(f"Main Allocator 实测={obs_alloc}，预期={exp_alloc}")
-        if exp_pso == "enabled" and obs_prefixes is not None and obs_prefixes != exp_pref:
-            mismatches.append(f"Sync Prefixes 实测={obs_prefixes}，预期={exp_pref}")
-        if obs_budget is not None and abs(obs_budget - exp_budget) > 0.05:
-            mismatches.append(f"Wait Budget 实测={obs_budget} ms，预期={exp_budget:.1f} ms")
+        if exp_pso == "enabled":
+            if obs_prefixes is None:
+                missing_observations.append("日志中缺少 Sync Prefixes 实测值")
+            elif obs_prefixes != exp_pref:
+                mismatches.append(f"Sync Prefixes 实测={obs_prefixes}，预期={exp_pref}")
+        if exp_budget is not None:
+            if obs_budget is None:
+                missing_observations.append("日志中缺少 Wait Budget 实测值")
+            elif abs(obs_budget - exp_budget) > 0.05:
+                mismatches.append(f"Wait Budget 实测={obs_budget} ms，预期={exp_budget:.1f} ms")
         if sections and "ALLOC_CACHEOBJECTS_MAIN" in sections:
             co_text = "\n".join(sections["ALLOC_CACHEOBJECTS_MAIN"])
             if "Requested Block Size 64.0 MB" not in co_text:
@@ -1508,6 +2033,20 @@ def cmd_verify(log_path: pathlib.Path | None = None) -> int:
         if obs_alloc != "dynamic":
             mismatches.append(f"当前磁盘为原版，但日志显示 Allocator={obs_alloc}")
 
+    if backup_error is not None:
+        print(f"\n[Verify Verdict] UNVERIFIED / INDETERMINATE: 原版备份不可用（{backup_error}），无法可靠判定。")
+        return 2
+    if live_overall != "stock" and not live_overall.startswith("profile:"):
+        print(
+            f"\n[Verify Verdict] UNVERIFIED / INDETERMINATE: 当前磁盘状态为 {live_overall}，"
+            "既不是明确原版也不是已知预设，禁止输出 MATCH。"
+        )
+        return 2
+    if missing_observations:
+        print("\n[Verify Verdict] UNVERIFIED / INDETERMINATE: 日志证据不完整，无法确认所有适用校验项：")
+        for item in missing_observations:
+            print("  -", item)
+        return 2
     if mismatches:
         print("\n[Verify Verdict] MISMATCH: 日志中的引擎配置与当前磁盘状态不符：")
         for item in mismatches:
@@ -1679,6 +2218,47 @@ def assert_no_reparse_in_chain(base: pathlib.Path, rel_subpath: pathlib.Path | N
             raise RuntimeError(f"安全检查中止：路径 {p} 为重解析点/联接 (-> {info['target']})，拒绝穿越操作。")
 
 
+def assert_no_reparse_in_full_chain(path: pathlib.Path) -> None:
+    absolute = pathlib.Path(os.path.abspath(str(path)))
+    cur = pathlib.Path(absolute.anchor)
+    parts = absolute.parts[1:] if absolute.anchor else absolute.parts
+    for part in parts:
+        cur = cur / part
+        info = get_reparse_info(cur)
+        if info["exists"] and info["is_reparse"]:
+            raise RuntimeError(
+                f"安全检查中止：目标完整路径链中的 {cur} 是重解析点/联接 (-> {info['target']})，拒绝穿越。"
+            )
+
+
+def assert_no_reparse_tree(root: pathlib.Path) -> None:
+    info = get_reparse_info(root)
+    if not info["exists"]:
+        return
+    if info["is_reparse"]:
+        raise RuntimeError(f"安全检查中止：{root} 是重解析点/联接 (-> {info['target']})。")
+    if not info["is_dir"]:
+        raise RuntimeError(f"安全检查中止：{root} 不是常规目录。")
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    ep = pathlib.Path(entry.path)
+                    st = os.lstat(ep)
+                    if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+                        raise RuntimeError(f"安全检查中止：目标既有目录树中发现重解析点/联接 {ep}。")
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append(ep)
+                    elif not stat.S_ISREG(st.st_mode):
+                        raise RuntimeError(f"安全检查中止：目标既有目录树中出现非普通文件/目录 {ep}。")
+        except RuntimeError:
+            raise
+        except OSError as exc:
+            raise RuntimeError(f"安全检查中止：无法完整扫描目标目录树 {cur}: {exc}")
+
+
 def walk_safe_tree(root: pathlib.Path) -> tuple[list[pathlib.Path], list[tuple[pathlib.Path, int]], list[pathlib.Path]]:
     dirs: list[pathlib.Path] = []
     files: list[tuple[pathlib.Path, int]] = []
@@ -1694,8 +2274,8 @@ def walk_safe_tree(root: pathlib.Path) -> tuple[list[pathlib.Path], list[tuple[p
                     ep = pathlib.Path(entry.path)
                     try:
                         st = os.lstat(ep)
-                    except OSError:
-                        continue
+                    except OSError as exc:
+                        raise RuntimeError(f"扫描目录时无法读取条目状态: {ep}: {exc}")
                     if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
                         reparse_hits.append(ep)
                         continue
@@ -1709,8 +2289,10 @@ def walk_safe_tree(root: pathlib.Path) -> tuple[list[pathlib.Path], list[tuple[p
                         stack.append(ep)
                     elif stat.S_ISREG(st.st_mode):
                         files.append((ep, st.st_size))
-        except FileNotFoundError:
-            continue
+        except FileNotFoundError as exc:
+            raise RuntimeError(f"扫描目录时条目消失，已中止以保证快照稳定: {cur}: {exc}")
+        except OSError as exc:
+            raise RuntimeError(f"扫描目录失败，已中止: {cur}: {exc}")
     return dirs, files, reparse_hits
 
 
@@ -1776,6 +2358,7 @@ def copy_tree_verified(
     dst_root: pathlib.Path,
     skip_spcb: bool = False,
     check_conflicts: bool = True,
+    manifest_out: list[dict] | None = None,
 ) -> tuple[int, int]:
     dirs, files, reparse_hits = walk_safe_tree(src_root)
     if reparse_hits:
@@ -1783,36 +2366,174 @@ def copy_tree_verified(
             f"源目录 {src_root} 内存在嵌套重解析点/联接 ({reparse_hits[0]})，为防跨目录操作已中止。"
         )
     spcb_root = (src_root / SHADER_CACHE_REL).resolve()
-    selected_files: list[tuple[pathlib.Path, pathlib.Path, int]] = []
+    selected_files: list[tuple[pathlib.Path, pathlib.Path, dict]] = []
+    manifest: list[dict] = []
     skipped_spcb_cnt = 0
     for fp, sz in files:
+        try:
+            st = os.lstat(fp)
+            if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+                raise RuntimeError(f"源文件是重解析点，拒绝复制: {fp}")
+            if not stat.S_ISREG(st.st_mode):
+                raise RuntimeError(f"源条目不是普通文件，拒绝复制: {fp}")
+            rel = fp.relative_to(src_root)
+            src_sha = sha256_file(fp)
+        except RuntimeError:
+            raise
+        except OSError as exc:
+            raise RuntimeError(f"扫描源文件失败，已中止: {fp}: {exc}")
+        copy_this = True
         if skip_spcb and fp.suffix.lower() == ".spcb":
             try:
                 fp.resolve().relative_to(spcb_root)
                 skipped_spcb_cnt += 1
-                continue
+                copy_this = False
             except ValueError:
                 pass
-        rel = fp.relative_to(src_root)
         dst_fp = dst_root / rel
-        if check_conflicts and dst_fp.exists():
-            if dst_fp.is_dir() or sha256_file(dst_fp) != sha256_file(fp):
-                raise RuntimeError(f"目标位置已存在不同内容的文件，拒绝覆盖: {dst_fp}")
-        selected_files.append((fp, dst_fp, sz))
+        entry = {
+            "path": rel.as_posix(),
+            "size": sz,
+            "mtime_ns": st.st_mtime_ns,
+            "sha256": src_sha,
+            "copy": copy_this,
+        }
+        manifest.append(entry)
+        if not copy_this:
+            continue
+        if check_conflicts:
+            dst_info = get_reparse_info(dst_fp)
+            if dst_info["exists"]:
+                if dst_info["is_reparse"] or dst_info["is_dir"] or sha256_file(dst_fp) != src_sha:
+                    raise RuntimeError(f"目标位置已存在不同内容或异常类型的文件，拒绝覆盖: {dst_fp}")
+        selected_files.append((fp, dst_fp, entry))
 
     for d in sorted(dirs, key=lambda p: len(p.parts)):
-        (dst_root / d.relative_to(src_root)).mkdir(parents=True, exist_ok=True)
+        dst_dir = dst_root / d.relative_to(src_root)
+        dst_info = get_reparse_info(dst_dir)
+        if dst_info["exists"] and (dst_info["is_reparse"] or not dst_info["is_dir"]):
+            raise RuntimeError(f"目标子目录路径异常（重解析点或非目录），拒绝写入: {dst_dir}")
+        dst_dir.mkdir(parents=True, exist_ok=True)
 
     copied_cnt = 0
-    for fp, dst_fp, _sz in selected_files:
+    for fp, dst_fp, entry in selected_files:
         dst_fp.parent.mkdir(parents=True, exist_ok=True)
-        if dst_fp.exists() and sha256_file(dst_fp) == sha256_file(fp):
-            continue
-        shutil.copy2(fp, dst_fp)
-        if sha256_file(dst_fp) != sha256_file(fp):
+        if not dst_fp.exists():
+            try:
+                shutil.copy2(fp, dst_fp)
+            except OSError as exc:
+                raise RuntimeError(f"复制文件失败，已中止: {fp} -> {dst_fp}: {exc}")
+            copied_cnt += 1
+        dst_st = os.lstat(dst_fp)
+        if getattr(dst_st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+            raise RuntimeError(f"复制目标变成重解析点，已中止: {dst_fp}")
+        if not stat.S_ISREG(dst_st.st_mode) or dst_st.st_size != entry["size"]:
+            raise RuntimeError(f"文件复制后大小/类型校验不一致: {dst_fp}")
+        if sha256_file(dst_fp) != entry["sha256"]:
             raise RuntimeError(f"文件复制后 SHA-256 校验不一致: {dst_fp}")
-        copied_cnt += 1
+        src_st = os.lstat(fp)
+        if src_st.st_size != entry["size"] or src_st.st_mtime_ns != entry["mtime_ns"] or sha256_file(fp) != entry["sha256"]:
+            raise RuntimeError(f"复制期间源文件发生改变，已中止以保证快照一致: {fp}")
+    if manifest_out is not None:
+        manifest_out.extend(manifest)
     return copied_cnt, skipped_spcb_cnt
+
+
+def merge_staged_tree_verified(staging: pathlib.Path, target: pathlib.Path, manifest: list[dict]) -> int:
+    moved = 0
+    for entry in manifest:
+        if not entry.get("copy"):
+            continue
+        rel = pathlib.Path(entry["path"])
+        src = staging / rel
+        dst = target / rel
+        if not src.is_file() or get_reparse_info(src)["is_reparse"]:
+            raise RuntimeError(f"迁移暂存文件缺失或异常: {src}")
+        if sha256_file(src) != entry["sha256"]:
+            raise RuntimeError(f"迁移暂存文件校验失败: {src}")
+        if dst.exists():
+            dst_info = get_reparse_info(dst)
+            if dst_info["is_reparse"] or dst_info["is_dir"] or sha256_file(dst) != entry["sha256"]:
+                raise RuntimeError(f"合并目标存在不同内容或异常类型，拒绝覆盖: {dst}")
+            continue
+        assert_no_reparse_in_full_chain(dst.parent)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(src, dst)
+        if sha256_file(dst) != entry["sha256"]:
+            raise RuntimeError(f"迁移合并后 SHA-256 校验失败: {dst}")
+        moved += 1
+    return moved
+
+
+def safe_remove_manifest_matched(root: pathlib.Path, manifest: list[dict]) -> tuple[int, list[str]]:
+    info = get_reparse_info(root)
+    if not info["exists"]:
+        return 0, []
+    if info["is_reparse"] or not info["is_dir"]:
+        raise RuntimeError(f"清理旧目录时发现根路径不是常规目录: {root}")
+    dirs, files, reparse_hits = walk_safe_tree(root)
+    if reparse_hits:
+        return 0, [f"旧目录中发现重解析点 {reparse_hits[0]}，已整体保留现场，未删除任何文件"]
+
+    manifest_map: dict[str, dict] = {}
+    for entry in manifest:
+        rel_text = str(entry.get("path") or "")
+        rel = pathlib.PurePosixPath(rel_text)
+        if not rel_text or rel.is_absolute() or ".." in rel.parts:
+            return 0, [f"迁移清单包含非法相对路径 {rel_text!r}，已整体保留现场"]
+        manifest_map[rel_text] = entry
+    actual_paths = {fp.relative_to(root).as_posix() for fp, _sz in files}
+    warnings = [
+        f"复制后出现未列入已验证清单的新文件，已保留: {root / pathlib.PurePosixPath(rel)}"
+        for rel in sorted(actual_paths - set(manifest_map))
+    ]
+
+    removed = 0
+    for rel_text, entry in manifest_map.items():
+        fp = root / pathlib.PurePosixPath(rel_text)
+        try:
+            st = os.lstat(fp)
+        except FileNotFoundError:
+            warnings.append(f"已验证清单中的文件已不存在，已跳过: {fp}")
+            continue
+        except OSError as exc:
+            warnings.append(f"无法核对文件 {fp}: {exc}，已保留")
+            continue
+        if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT or not stat.S_ISREG(st.st_mode):
+            warnings.append(f"文件类型已变化（重解析点/非普通文件），已保留: {fp}")
+            continue
+        if st.st_size != entry.get("size") or sha256_file(fp) != entry.get("sha256"):
+            warnings.append(f"复制后文件大小或 SHA-256 已变化，已保留原文件: {fp}")
+            continue
+        try:
+            set_file_readonly(fp, False)
+            fp.unlink()
+            removed += 1
+        except OSError as exc:
+            warnings.append(f"删除已验证文件失败，已保留: {fp}: {exc}")
+
+    candidates: set[pathlib.Path] = set()
+    for rel_text in manifest_map:
+        cur = (root / pathlib.PurePosixPath(rel_text)).parent
+        while cur != root.parent and cur != root:
+            candidates.add(cur)
+            cur = cur.parent
+    for d in sorted(candidates, key=lambda p: len(p.parts), reverse=True):
+        d_info = get_reparse_info(d)
+        if not d_info["exists"]:
+            continue
+        if d_info["is_reparse"] or not d_info["is_dir"]:
+            warnings.append(f"待清理路径类型异常，已保留: {d}")
+            continue
+        try:
+            d.rmdir()
+        except OSError:
+            pass
+    try:
+        root.rmdir()
+    except OSError:
+        pass
+    return removed, warnings
 
 
 def safe_remove_regular_tree(root: pathlib.Path) -> None:
@@ -1901,6 +2622,10 @@ def cmd_cache_clean(temp_root_override: str | None = None) -> None:
     cmd_cache_status(temp_root_override)
 
 
+def _write_cache_migration_state(state: dict) -> None:
+    atomic_write_json(CACHE_MIGRATION_STATE_FILE, state)
+
+
 def cmd_cache_migrate(
     clean_existing_junction: bool = False,
     keep_spcb: bool = False,
@@ -1912,9 +2637,9 @@ def cmd_cache_migrate(
         if running:
             raise SystemExit(f"检测到游戏正在运行 ({running[0]})，请先退出游戏再迁移缓存。")
 
-        if get_reparse_info(MIGRATED_CACHE_DIR)["is_reparse"]:
+        target_info = get_reparse_info(MIGRATED_CACHE_DIR)
+        if target_info["is_reparse"]:
             raise SystemExit(f"安全中止：目标目录 {MIGRATED_CACHE_DIR} 本身是重解析点，无法作为迁移目标。")
-        MIGRATED_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
         info = get_reparse_info(manjuu_dir)
         if is_our_managed_junction(manjuu_dir, MIGRATED_CACHE_DIR):
@@ -1933,23 +2658,89 @@ def cmd_cache_migrate(
             )
         if info["exists"] and not info["is_dir"]:
             raise SystemExit(f"安全中止：{manjuu_dir} 是普通文件而非目录，拒绝迁移。")
+        if target_info["exists"] and not target_info["is_dir"]:
+            raise SystemExit(f"安全中止：迁移目标 {MIGRATED_CACHE_DIR} 是普通文件而非目录。")
+        if paths_overlap(manjuu_dir, MIGRATED_CACHE_DIR):
+            raise SystemExit(
+                f"安全中止：源目录 {manjuu_dir} 与迁移目标 {MIGRATED_CACHE_DIR} 相同或存在祖先/后代包含关系，"
+                "继续操作可能形成循环联接。"
+            )
+        assert_no_reparse_in_full_chain(manjuu_dir)
+        assert_no_reparse_in_full_chain(MIGRATED_CACHE_DIR)
+        MIGRATED_CACHE_DIR.parent.mkdir(parents=True, exist_ok=True)
+        assert_no_reparse_in_full_chain(MIGRATED_CACHE_DIR.parent)
+        target_exists = get_reparse_info(MIGRATED_CACHE_DIR)["exists"]
+        if target_exists:
+            # Merging is allowed only after every existing target path is known to be link-free.
+            assert_no_reparse_tree(MIGRATED_CACHE_DIR)
 
+        migration_id = f"{os.getpid()}_{time.time_ns()}"
+        staging = MIGRATED_CACHE_DIR.parent / f".{MIGRATED_CACHE_DIR.name}.azuropt_stage_{migration_id}"
+        staging.mkdir(parents=False, exist_ok=False)
         probe = manjuu_dir.parent / f".azuropt_junc_probe_{os.getpid()}_{time.time_ns()}"
         try:
-            create_ntfs_junction(probe, MIGRATED_CACHE_DIR)
+            create_ntfs_junction(probe, staging)
         finally:
             if get_reparse_info(probe)["exists"]:
                 try:
                     os.rmdir(probe)
                 except OSError:
                     pass
+        migration_state = {
+            "version": 1,
+            "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "phase": "staging_created",
+            "source": str(manjuu_dir),
+            "target": str(MIGRATED_CACHE_DIR),
+            "staging": str(staging),
+            "old_backup": None,
+            "manifest_file": str(CACHE_MIGRATION_MANIFEST_FILE),
+        }
+        _write_cache_migration_state(migration_state)
 
         if info["exists"] and info["is_dir"]:
+            manifest: list[dict] = []
             copied_cnt, skipped_spcb = copy_tree_verified(
-                manjuu_dir, MIGRATED_CACHE_DIR, skip_spcb=not keep_spcb, check_conflicts=True
+                manjuu_dir,
+                staging,
+                skip_spcb=not keep_spcb,
+                check_conflicts=False,
+                manifest_out=manifest,
             )
+            assert_no_reparse_tree(staging)
+            atomic_write_json(
+                CACHE_MIGRATION_MANIFEST_FILE,
+                {
+                    "source": str(manjuu_dir),
+                    "target": str(MIGRATED_CACHE_DIR),
+                    "created_at": migration_state["started_at"],
+                    "files": manifest,
+                },
+            )
+            migration_state["phase"] = "staging_verified"
+            migration_state["file_count"] = len(manifest)
+            _write_cache_migration_state(migration_state)
+            if target_exists:
+                assert_no_reparse_tree(MIGRATED_CACHE_DIR)
+                merge_staged_tree_verified(staging, MIGRATED_CACHE_DIR, manifest)
+                _remove_own_staging_dir(staging)
+                migration_state["phase"] = "target_merged"
+            else:
+                if get_reparse_info(MIGRATED_CACHE_DIR)["exists"]:
+                    raise RuntimeError("迁移目标在暂存期间被其他进程创建，已中止；源目录保持不变。")
+                os.rename(staging, MIGRATED_CACHE_DIR)
+                migration_state["phase"] = "target_published"
+            _write_cache_migration_state(migration_state)
+
             old_backup = manjuu_dir.parent / f".manjuu.azuropt_old_{os.getpid()}_{time.time_ns()}"
+            if get_reparse_info(old_backup)["exists"]:
+                raise RuntimeError(f"旧目录恢复位置已存在，拒绝覆盖: {old_backup}")
+            migration_state["old_backup"] = str(old_backup)
+            migration_state["phase"] = "source_rename_pending"
+            _write_cache_migration_state(migration_state)
             os.rename(manjuu_dir, old_backup)
+            migration_state["phase"] = "source_renamed"
+            _write_cache_migration_state(migration_state)
             try:
                 create_ntfs_junction(manjuu_dir, MIGRATED_CACHE_DIR)
                 if not is_our_managed_junction(manjuu_dir, MIGRATED_CACHE_DIR):
@@ -1962,14 +2753,48 @@ def cmd_cache_migrate(
                         pass
                 if not get_reparse_info(manjuu_dir)["exists"] and old_backup.exists():
                     os.rename(old_backup, manjuu_dir)
+                migration_state["phase"] = "junction_failed_source_restored"
+                _write_cache_migration_state(migration_state)
                 raise
-            safe_remove_regular_tree(old_backup)
+            migration_state["phase"] = "junction_created"
+            _write_cache_migration_state(migration_state)
+            migration_state["phase"] = "cleanup_started"
+            _write_cache_migration_state(migration_state)
+            removed_cnt, cleanup_warnings = safe_remove_manifest_matched(old_backup, manifest)
+            migration_state["phase"] = "completed"
+            migration_state["cleanup_removed"] = removed_cnt
+            migration_state["cleanup_warnings"] = cleanup_warnings
+            migration_state["old_backup_remaining"] = old_backup.exists()
+            _write_cache_migration_state(migration_state)
+            for warning in cleanup_warnings:
+                print(f"[Cache Migrate][警告] {warning}")
+            if old_backup.exists():
+                print(
+                    f"[Cache Migrate][警告] 旧目录中仍有无法安全删除或复制后新增/变化的内容，"
+                    f"已完整保留在: {old_backup}"
+                )
             print(
                 f"[Cache Migrate] 已迁移完成：保留并复制 {copied_cnt} 个常规文件，"
-                f"清理旧 .spcb {skipped_spcb} 个，已创建联接 {manjuu_dir} -> {MIGRATED_CACHE_DIR}"
+                f"清理旧 .spcb {skipped_spcb} 个，按验证清单删除旧文件 {removed_cnt} 个，"
+                f"已创建联接 {manjuu_dir} -> {MIGRATED_CACHE_DIR}"
             )
         else:
+            atomic_write_json(
+                CACHE_MIGRATION_MANIFEST_FILE,
+                {
+                    "source": str(manjuu_dir),
+                    "target": str(MIGRATED_CACHE_DIR),
+                    "created_at": migration_state["started_at"],
+                    "files": [],
+                },
+            )
+            _remove_own_staging_dir(staging)
+            MIGRATED_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            migration_state["phase"] = "target_created"
+            _write_cache_migration_state(migration_state)
             create_ntfs_junction(manjuu_dir, MIGRATED_CACHE_DIR)
+            migration_state["phase"] = "completed"
+            _write_cache_migration_state(migration_state)
             print(f"[Cache Migrate] 已创建目录联接: {manjuu_dir} -> {MIGRATED_CACHE_DIR}")
     cmd_cache_status(temp_root_override)
 
@@ -2038,7 +2863,8 @@ def _run_perf_monitor_subcommand(sub_args: list[str]) -> None:
     if not pm_script.is_file():
         print(f"[提示] 未找到性能监控脚本: {pm_script}")
         return
-    cmd = [sys.executable, str(pm_script), "--game-dir", str(GAME_ROOT), *sub_args]
+    # Place --game-dir after the subcommand so argparse subparsers cannot overwrite it with None.
+    cmd = [sys.executable, str(pm_script), *sub_args, "--game-dir", str(GAME_ROOT)]
     subprocess.run(cmd, check=False)
 
 
@@ -2069,8 +2895,8 @@ def cmd_menu() -> None:
         print(f"  游戏目录 : {GAME_ROOT} ({GAME_ROOT_SOURCE})")
         print(f"  当前状态 : {status_brief}")
         print("-" * 68)
-        print("  [1] 开启 / 更新优化 Mod（Mimalloc 极速档 — 强烈推荐）")
-        print("  [2] 切换其他优化预设（均衡档 / 帧率优先档 / 极致视距档）")
+        print("  [1] 开启 / 更新优化 Mod（平衡档 — 默认推荐，Mimalloc 无锁）")
+        print("  [2] 切换优化档位（性能档 / 平衡档 / 质量档）")
         print("  [3] 一键卸载并还原原版（SHA-256 无损还原）")
         print("  [4] 检验 Player.log 优化生效情况 (verify)")
         print("  [5] C盘着色器缓存治理（查看 / 迁移出C盘 / 仅清理 / 还原）")
@@ -2090,15 +2916,14 @@ def cmd_menu() -> None:
             if choice == "0":
                 return
             elif choice == "1":
-                cmd_apply("mimalloc", refresh_backup=False)
+                cmd_apply("balanced", refresh_backup=False)
             elif choice == "2":
                 print("\n可选预设：")
-                print("  [1] mimalloc     - 无锁 Mimalloc 极速档（推荐，实测最高帧率）")
-                print("  [2] balanced     - 均衡优化档（原生 dynamic 256 桶块 + 8 GiB 流送）")
-                print("  [3] fps_max      - 帧率优先档（收紧远景地形换帧率）")
-                print("  [4] max_distance - 极致视距档（16 GB 显存，10 GiB 预算 + 128 MB 上传）")
-                sub_c = input("请输入预设编号 [1-4，留空返回]: ").strip()
-                mapping = {"1": "mimalloc", "2": "balanced", "3": "fps_max", "4": "max_distance"}
+                print("  [1] performance - 性能档（极速低耗：无锁 Mimalloc + Job 8/BG 4 + 轻量流送，最低 CPU 与 P99）")
+                print("  [2] balanced    - 平衡档（默认推荐：无锁 Mimalloc + Job 8/BG 4 + 8 GiB 高清流送与地形柔化）")
+                print("  [3] quality     - 质量档（16 GB 显存高配：无锁 Mimalloc + 10 GiB 预算 + 128 MB 上传 + 极致视距）")
+                sub_c = input("请输入预设编号 [1-3，留空返回]: ").strip()
+                mapping = {"1": "performance", "2": "balanced", "3": "quality"}
                 if sub_c in mapping:
                     cmd_apply(mapping[sub_c], refresh_backup=False)
             elif choice == "3":
@@ -2129,7 +2954,7 @@ def cmd_menu() -> None:
                 cmd_status()
                 ans = input("\n如游戏已更新并需归档旧备份重建基线，请输入 R（直接回车返回）: ").strip().lower()
                 if ans == "r":
-                    prof = input("重建基线后要应用的预设 [默认 mimalloc]: ").strip() or "mimalloc"
+                    prof = input("重建基线后要应用的预设 [默认 balanced]: ").strip() or "balanced"
                     cmd_apply(prof, refresh_backup=True)
             elif choice == "9":
                 raw_dir = input("\n请粘贴或拖入新的游戏目录（AzurPromilia 或 AzurPromilia_Game）: ").strip()
@@ -2156,7 +2981,7 @@ def main() -> None:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
         "--game-dir",
-        default=None,
+        default=argparse.SUPPRESS,
         help="显式指定游戏根目录（不指定则自动检查本地目录与 Windows 注册表）",
     )
 
@@ -2186,7 +3011,7 @@ def main() -> None:
     cmd = args.cmd or "menu"
 
     game_root, source = resolve_game_root(
-        explicit_dir=args.game_dir,
+        explicit_dir=getattr(args, "game_dir", None),
         allow_interactive=(cmd == "menu"),
     )
     configure_game_root(game_root, source)

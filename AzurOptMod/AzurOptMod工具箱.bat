@@ -1,9 +1,9 @@
 @echo off
 chcp 65001 >nul
-setlocal
+setlocal DisableDelayedExpansion
 set "PY_CMD="
-py -3 -c "import sys; assert sys.hexversion >= 0x030a0000" >nul 2>&1 && set "PY_CMD=py -3"
-if not defined PY_CMD python -c "import sys; assert sys.hexversion >= 0x030a0000" >nul 2>&1 && set "PY_CMD=python"
+py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1 && set "PY_CMD=py -3"
+if not defined PY_CMD python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1 && set "PY_CMD=python"
 if not defined PY_CMD (
     echo [错误] 未检测到 Python 3.10+ 运行环境，请先安装 Python 3.10 或更高版本。
     echo.
