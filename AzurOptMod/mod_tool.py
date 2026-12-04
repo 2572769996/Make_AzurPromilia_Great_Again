@@ -19,7 +19,11 @@ import tempfile
 import time
 import winreg
 
-GAME_ROOT = pathlib.Path(__file__).resolve().parent.parent
+TOOL_DIR = pathlib.Path(__file__).resolve().parent
+GAME_ROOT = TOOL_DIR.parent
+CLIENTS = {"cn": ("国服", "AzurPromilia", "manjuu"), "jp": ("日服", "AzurPromiliaJP", "YostarJP")}
+CLIENT = "cn"
+JP_CACHE_ROOT: pathlib.Path | None = None
 GAME_ROOT_SOURCE = "脚本父目录"
 MOD_DIR = pathlib.Path(__file__).resolve().parent
 BACKUP_DIR = MOD_DIR / "backup"
@@ -38,15 +42,12 @@ GGM_REL = pathlib.Path("AzurPromilia_Data/globalgamemanagers")
 GAME_EXE_NAME = "AzurPromilia.exe"
 
 
-def is_valid_game_root(path: pathlib.Path) -> bool:
-    # A single config file can be missing after an interrupted/manual change.
-    # restore is still able to rebuild it from a fully verified stock backup.
+def is_valid_game_root(path: pathlib.Path, client: str = "auto") -> bool:
     try:
-        return (
-            path.is_dir()
-            and (path / GAME_EXE_NAME).is_file()
-            and (path / BOOT_CONFIG_REL).parent.is_dir()
-        )
+        return any((client == "auto" or key == client)
+                   and (path / (stem + ".exe")).is_file()
+                   and (path / (stem + "_Data")).is_dir()
+                   for key, (_, stem, _) in CLIENTS.items())
     except OSError:
         return False
 
@@ -68,10 +69,10 @@ def _clean_registry_path(raw: str) -> str:
             text = text[: -len(suffix)]
     if "," in text and text.rsplit(",", 1)[1].lstrip("-").isdigit():
         text = text.rsplit(",", 1)[0]
-    return text.strip().strip('"')
+    return os.path.expandvars(text.strip().strip('"'))
 
 
-def _expand_game_root_candidates(raw_path: str) -> list[pathlib.Path]:
+def _expand_game_root_candidates(raw_path: str, include_parents: bool = True) -> list[pathlib.Path]:
     cleaned = _clean_registry_path(raw_path)
     if not cleaned:
         return []
@@ -79,27 +80,27 @@ def _expand_game_root_candidates(raw_path: str) -> list[pathlib.Path]:
     base_dirs: list[pathlib.Path] = []
     if p.suffix.lower() in (".exe", ".lnk", ".ico", ".dll"):
         base_dirs.append(p.parent)
-        if p.parent.parent != p.parent:
+        if include_parents and p.parent.parent != p.parent:
             base_dirs.append(p.parent.parent)
     else:
         base_dirs.append(p)
-        if p.parent != p:
+        if include_parents and p.parent != p:
             base_dirs.append(p.parent)
 
     out: list[pathlib.Path] = []
     for bd in base_dirs:
         out.append(bd)
-        out.append(bd / "AzurPromilia_Game")
+        out.extend(bd / name for name in ("AzurPromilia_Game", "AZUPRO_JP", "AzurPromiliaJP"))
     return out
 
 
-def discover_game_roots_from_registry() -> list[tuple[pathlib.Path, str]]:
+def discover_game_roots_from_registry(client: str = "auto") -> list[tuple[pathlib.Path, str]]:
     """Discover valid AzurPromilia_Game directories from Windows Registry."""
     results: list[tuple[pathlib.Path, str]] = []
     seen: set[str] = set()
 
     def _try_add(candidate: pathlib.Path, source: str) -> None:
-        if not is_valid_game_root(candidate):
+        if not is_valid_game_root(candidate, client):
             return
         try:
             resolved = candidate.resolve()
@@ -137,7 +138,7 @@ def discover_game_roots_from_registry() -> list[tuple[pathlib.Path, str]]:
                                 except OSError:
                                     pass
                             blob = " ".join([child_name, vals.get("DisplayName", ""), vals.get("Publisher", ""), vals.get("InstallLocation", "")]).lower()
-                            if any(tok in blob for tok in ("azurpromilia", "蓝色星原", "旅谣", "蛮奈", "蛮啾", "manjuu")):
+                            if any(tok in blob for tok in ("azurpromilia", "蓝色星原", "旅谣", "蛮奈", "蛮啾", "manjuu", "azupro", "アズールプロミリア")):
                                 for vname in ("InstallLocation", "DisplayIcon", "UninstallString"):
                                     raw_v = vals.get(vname, "")
                                     if not raw_v:
@@ -165,7 +166,7 @@ def discover_game_roots_from_registry() -> list[tuple[pathlib.Path, str]]:
                         idx += 1
                     except OSError:
                         break
-                    if isinstance(vname, str) and "azurpromilia.exe" in vname.lower():
+                    if isinstance(vname, str) and any((stem + ".exe").lower() in vname.lower() for _, stem, _ in CLIENTS.values()):
                         for cand in _expand_game_root_candidates(vname):
                             _try_add(cand, label)
         except OSError:
@@ -174,49 +175,63 @@ def discover_game_roots_from_registry() -> list[tuple[pathlib.Path, str]]:
     return results
 
 
-def configure_game_root(game_root: pathlib.Path, source: str) -> None:
-    global GAME_ROOT, GAME_ROOT_SOURCE, MIGRATED_CACHE_DIR
-    GAME_ROOT = game_root.resolve()
-    GAME_ROOT_SOURCE = source
-
-    # Keep legacy MOD_DIR/ShaderCache_Manjuu when running inside the game directory or if already active/present;
-    # otherwise place migrated shader cache on the game's drive to genuinely free C:\ space.
-    legacy_cache = MOD_DIR / "ShaderCache_Manjuu"
-    inside_game = False
-    try:
-        MOD_DIR.resolve().relative_to(GAME_ROOT)
-        inside_game = True
-    except ValueError:
-        inside_game = False
-
-    if inside_game or legacy_cache.exists():
-        MIGRATED_CACHE_DIR = legacy_cache
+def configure_game_root(game_root: pathlib.Path, source: str = "指定目录", client: str = "auto") -> None:
+    global GAME_ROOT, GAME_ROOT_SOURCE, CLIENT, GAME_EXE_NAME, PLAYER_LOG
+    global MOD_DIR, BACKUP_DIR, STATE_FILE, LOCK_FILE, TXN_FILE, TXN_ROLLBACK_DIR
+    global BOOT_CONFIG_REL, GGM_REL, SHADER_CACHE_REL, MIGRATED_CACHE_DIR, JP_CACHE_ROOT
+    global CACHE_MIGRATION_STATE_FILE, CACHE_MIGRATION_MANIFEST_FILE
+    root = game_root.expanduser().resolve()
+    matches = [key for key in CLIENTS if is_valid_game_root(root, key) and client in ("auto", key)]
+    if len(matches) != 1:
+        raise RuntimeError(f"无法唯一识别客户端: {root}；请核对 exe / Data，或用 --client cn/jp 选择区服。")
+    CLIENT = matches[0]
+    label, stem, company = CLIENTS[CLIENT]
+    GAME_ROOT, GAME_ROOT_SOURCE = root, source
+    GAME_EXE_NAME = stem + ".exe"
+    BOOT_CONFIG_REL = pathlib.Path(stem + "_Data/boot.config")
+    GGM_REL = pathlib.Path(stem + "_Data/globalgamemanagers")
+    PLAYER_LOG = pathlib.Path.home() / "AppData/LocalLow" / company / stem / "Player.log"
+    # Preserve existing CN backups; isolate JP data by installation directory.
+    MOD_DIR = TOOL_DIR if CLIENT == "cn" else TOOL_DIR / "clients/jp" / game_root_identity(root)
+    BACKUP_DIR, STATE_FILE = MOD_DIR / "backup", MOD_DIR / "state.json"
+    LOCK_FILE, TXN_FILE = MOD_DIR / ".operation.lock", MOD_DIR / ".txn.json"
+    TXN_ROLLBACK_DIR = MOD_DIR / ".txn_rollback"
+    CACHE_MIGRATION_STATE_FILE = MOD_DIR / ".cache_migration_state.json"
+    CACHE_MIGRATION_MANIFEST_FILE = MOD_DIR / ".cache_migration_manifest.json"
+    SHADER_CACHE_REL = pathlib.Path("ShaderProgramCodeCache" if CLIENT == "jp" else "AzurPromilia/ShaderProgramCodeCache")
+    if CLIENT == "jp":
+        MIGRATED_CACHE_DIR = GAME_ROOT / "AzurOptMod_ShaderCache_JP"
     else:
-        MIGRATED_CACHE_DIR = GAME_ROOT / "AzurOptMod_ShaderCache"
+        legacy = MOD_DIR / "ShaderCache_Manjuu"
+        inside_game = MOD_DIR.resolve().is_relative_to(GAME_ROOT)
+        MIGRATED_CACHE_DIR = legacy if inside_game or legacy.exists() else GAME_ROOT / "AzurOptMod_ShaderCache"
+    JP_CACHE_ROOT = None
 
 
 def resolve_game_root(
     explicit_dir: str | None = None,
     allow_interactive: bool = False,
+    client: str = "auto",
 ) -> tuple[pathlib.Path, str]:
     # 1. Explicit CLI --game-dir or AZUR_GAME_DIR environment variable
     raw_explicit = explicit_dir or os.environ.get("AZUR_GAME_DIR")
     if raw_explicit:
-        for cand in _expand_game_root_candidates(raw_explicit):
-            if is_valid_game_root(cand):
+        for cand in _expand_game_root_candidates(raw_explicit, include_parents=False):
+            if is_valid_game_root(cand, client):
                 src = "命令行 --game-dir" if explicit_dir else "环境变量 AZUR_GAME_DIR"
                 return cand.resolve(), src
         raise SystemExit(
             f"[错误] 指定的游戏目录无效: {raw_explicit}\n"
-            f"请确认该目录（或其子目录 AzurPromilia_Game）包含 {GAME_EXE_NAME} 与 AzurPromilia_Data 目录。"
+            f"请确认该目录（或其子目录 AzurPromilia_Game）包含 AzurPromilia.exe / AzurPromiliaJP.exe 与对应 Data 目录。"
         )
 
     # 2. Adjacent local placement (backward compatible with AzurPromilia_Game\AzurOptMod\)
     for cand, label in (
-        (MOD_DIR.parent, "脚本父目录"),
-        (MOD_DIR.parent / "AzurPromilia_Game", "脚本同级 AzurPromilia_Game"),
+        (TOOL_DIR.parent, "脚本父目录"),
+        (TOOL_DIR.parent / "AzurPromilia_Game", "脚本同级 AzurPromilia_Game"),
+        (TOOL_DIR.parent / "AZUPRO_JP", "脚本同级 AZUPRO_JP"),
     ):
-        if is_valid_game_root(cand):
+        if is_valid_game_root(cand, client):
             return cand.resolve(), label
 
     # 3. Previously saved game_root in state.json (if still valid)
@@ -227,13 +242,13 @@ def resolve_game_root(
             sr = st.get("game_root")
             if isinstance(sr, str) and sr:
                 sp = pathlib.Path(sr)
-                if is_valid_game_root(sp):
+                if is_valid_game_root(sp, client):
                     saved_root = sp.resolve()
         except Exception:
             pass
 
     # 4. Windows Registry auto-discovery
-    reg_hits = discover_game_roots_from_registry()
+    reg_hits = [(p, src) for p, src in discover_game_roots_from_registry(client) if is_valid_game_root(p, client)]
     if saved_root is not None:
         saved_norm = os.path.normcase(os.path.realpath(str(saved_root)))
         if not any(os.path.normcase(os.path.realpath(str(p))) == saved_norm for p, _ in reg_hits):
@@ -252,7 +267,12 @@ def resolve_game_root(
             for idx, (p, src) in enumerate(reg_hits, 1):
                 print(f"  [{idx}] {p}  ({src})")
             while True:
-                ans = input("请输入编号（默认 1）: ").strip() or "1"
+                try:
+                    ans = input("请输入编号（0 取消）: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    raise SystemExit("已取消。")
+                if ans.lower() in ("", "0", "q"):
+                    raise SystemExit("已取消。")
                 if ans.isdigit() and 1 <= int(ans) <= len(reg_hits):
                     return reg_hits[int(ans) - 1]
                 print("输入无效，请重新输入。")
@@ -263,15 +283,15 @@ def resolve_game_root(
 
     if allow_interactive and sys.stdin.isatty():
         print("\n[GameDir] 未在本地邻近目录或注册表中自动找到《蓝色星原：旅谣》。")
-        print("请直接将游戏根目录（AzurPromilia 或 AzurPromilia_Game）拖入窗口并按回车：")
+        print("请直接将游戏根目录（国服或日服根目录）拖入窗口并按回车：")
         while True:
             raw_in = input("游戏目录路径 (留空退出): ").strip()
             if not raw_in:
                 raise SystemExit("已取消。")
-            for cand in _expand_game_root_candidates(raw_in):
-                if is_valid_game_root(cand):
+            for cand in _expand_game_root_candidates(raw_in, include_parents=False):
+                if is_valid_game_root(cand, client):
                     return cand.resolve(), "手动输入路径"
-            print(f"该目录未包含 {GAME_EXE_NAME} 与 AzurPromilia_Data，请重新输入。")
+            print(f"该目录未包含 AzurPromilia.exe / AzurPromiliaJP.exe 与对应 Data，请重新输入。")
 
     raise SystemExit(
         "[错误] 未能自动定位《蓝色星原：旅谣》游戏目录（已检查脚本父目录与 Windows 注册表）。\n"
@@ -294,11 +314,8 @@ INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 # QualitySettings ClassID 47 starts at file offset 941776 (size 432).
 # Quality[0] "Ultra"  payload starts at 941776 + 20  = 941796
 # Quality[1] "Medium" payload starts at 941776 + 220 = 941996
-QS_HEADER_OFF = 941776
 QS_OBJ_SIZE = 432
 QS_CLASS_ID = 47
-ULTRA_BASE = QS_HEADER_OFF + 20
-MEDIUM_BASE = QS_HEADER_OFF + 220
 
 # Field definitions: (name, relative_offset, struct_fmt, expected_ultra_orig, expected_medium_orig)
 QUALITY_FIELDS = [
@@ -357,10 +374,11 @@ def validate_quality_value(name: str, value: object) -> None:
 
 
 def validate_quality_bytes(data: bytes) -> None:
+    hdr = verify_ggm_structure(data)
     for name, rel_off, fmt, _exp_u, _exp_m in QUALITY_FIELDS:
-        for base in (ULTRA_BASE, MEDIUM_BASE):
+        for base in (hdr["qs_offset"] + 20, hdr["qs_offset"] + 220):
             pos = base + rel_off
-            if pos + struct.calcsize(fmt) > QS_HEADER_OFF + QS_OBJ_SIZE:
+            if pos + struct.calcsize(fmt) > hdr["qs_offset"] + hdr["qs_size"]:
                 raise RuntimeError(f"QualitySettings 字段 {name} 超出对象边界。")
             value = struct.unpack_from(fmt, data, pos)[0]
             validate_quality_value(name, value)
@@ -827,9 +845,9 @@ def parse_ggm_header(data: bytes) -> dict:
     if len(qs_matches) != 1:
         raise RuntimeError(f"globalgamemanagers 中 QualitySettings(ClassID 47) 数量异常 ({len(qs_matches)})。")
     path_id, qs_off, qs_sz = qs_matches[0]
-    if qs_off != QS_HEADER_OFF or qs_sz != QS_OBJ_SIZE or qs_off + qs_sz > len(data):
+    if qs_sz != QS_OBJ_SIZE or qs_off + qs_sz > len(data):
         raise RuntimeError(
-            f"QualitySettings 对象区间变化 (offset={qs_off}, size={qs_sz}；预期 offset={QS_HEADER_OFF}, size={QS_OBJ_SIZE})，客户端可能已更新，已中止写入。"
+            f"QualitySettings 对象区间变化 (offset={qs_off}, size={qs_sz}；预期 size={QS_OBJ_SIZE})，客户端可能已更新，已中止写入。"
         )
     return {
         "unity_version": unity_ver,
@@ -845,15 +863,16 @@ def parse_ggm_header(data: bytes) -> dict:
 
 def verify_ggm_structure(data: bytes) -> dict:
     hdr = parse_ggm_header(data)
-    cur_q, q_cnt = struct.unpack_from("<ii", data, QS_HEADER_OFF)
-    u_len = struct.unpack_from("<I", data, QS_HEADER_OFF + 8)[0]
-    if u_len > 64 or QS_HEADER_OFF + 12 + u_len > QS_HEADER_OFF + QS_OBJ_SIZE:
+    qs_off = hdr["qs_offset"]
+    cur_q, q_cnt = struct.unpack_from("<ii", data, qs_off)
+    u_len = struct.unpack_from("<I", data, qs_off + 8)[0]
+    if u_len > 64 or 12 + u_len > QS_OBJ_SIZE:
         raise RuntimeError("QualitySettings Ultra 名称长度异常。")
-    u_name = data[QS_HEADER_OFF + 12 : QS_HEADER_OFF + 12 + u_len]
-    m_len = struct.unpack_from("<I", data, QS_HEADER_OFF + 208)[0]
-    if m_len > 64 or QS_HEADER_OFF + 212 + m_len > QS_HEADER_OFF + QS_OBJ_SIZE:
+    u_name = data[qs_off + 12 : qs_off + 12 + u_len]
+    m_len = struct.unpack_from("<I", data, qs_off + 208)[0]
+    if m_len > 64 or 212 + m_len > QS_OBJ_SIZE:
         raise RuntimeError("QualitySettings Medium 名称长度异常。")
-    m_name = data[QS_HEADER_OFF + 212 : QS_HEADER_OFF + 212 + m_len]
+    m_name = data[qs_off + 212 : qs_off + 212 + m_len]
     if q_cnt != 2 or u_name != b"Ultra" or m_name != b"Medium":
         raise RuntimeError(
             f"QualitySettings 结构签名不匹配 (count={q_cnt}, names={u_name!r}/{m_name!r})，客户端可能已更新，已中止写入。"
@@ -863,19 +882,19 @@ def verify_ggm_structure(data: bytes) -> dict:
 
 def verify_original_values(data: bytes) -> dict:
     hdr = verify_ggm_structure(data)
+    ultra_base, medium_base = hdr["qs_offset"] + 20, hdr["qs_offset"] + 220
     for name, rel_off, fmt, exp_u, exp_m in QUALITY_FIELDS:
         exp_u_bytes = struct.pack(fmt, exp_u)
         exp_m_bytes = struct.pack(fmt, exp_m)
         fsize = len(exp_u_bytes)
-        got_u_bytes = data[ULTRA_BASE + rel_off : ULTRA_BASE + rel_off + fsize]
-        got_m_bytes = data[MEDIUM_BASE + rel_off : MEDIUM_BASE + rel_off + fsize]
+        got_u_bytes = data[ultra_base + rel_off : ultra_base + rel_off + fsize]
+        got_m_bytes = data[medium_base + rel_off : medium_base + rel_off + fsize]
         if got_u_bytes != exp_u_bytes or got_m_bytes != exp_m_bytes:
-            val_u = struct.unpack_from(fmt, data, ULTRA_BASE + rel_off)[0]
-            val_m = struct.unpack_from(fmt, data, MEDIUM_BASE + rel_off)[0]
+            val_u = struct.unpack_from(fmt, data, ultra_base + rel_off)[0]
+            val_m = struct.unpack_from(fmt, data, medium_base + rel_off)[0]
             raise RuntimeError(
                 f"原版字段校验失败 {name}: Ultra={val_u} (预期 {exp_u}), Medium={val_m} (预期 {exp_m})。"
             )
-    validate_quality_bytes(data)
     return hdr
 
 
@@ -902,6 +921,8 @@ def load_and_verify_backup() -> tuple[dict, bytes, bytes] | None:
     meta, err = safe_load_json(meta_path)
     if err or meta is None:
         raise RuntimeError(f"原版备份清单损坏: {err}")
+    if meta.get("client", "cn") != CLIENT:
+        raise RuntimeError("原版备份属于其他区服，拒绝用于当前客户端。")
     for key in ("boot.config", "globalgamemanagers"):
         if key not in meta or not isinstance(meta[key], dict) or "sha256" not in meta[key] or "size" not in meta[key]:
             raise RuntimeError(f"原版备份清单缺少 {key} 的 sha256/size 字段。")
@@ -1059,6 +1080,7 @@ def create_backup_atomic(
     boot_sha = sha256_bytes(boot_bytes)
     ggm_sha = sha256_bytes(ggm_bytes)
     meta = {
+        "client": CLIENT,
         "boot.config": {"sha256": boot_sha, "size": len(boot_bytes)},
         "globalgamemanagers": {"sha256": ggm_sha, "size": len(ggm_bytes)},
         "build_guid": boot_kv.get("build-guid", ""),
@@ -1151,15 +1173,15 @@ def patch_boot_config(orig_text: str, overrides: dict) -> str:
 
 
 def patch_ggm(orig_bytes: bytes, ultra_cfg: dict, medium_cfg: dict) -> bytes:
-    verify_original_values(orig_bytes)
+    hdr = verify_original_values(orig_bytes)
     for name, value in {**ultra_cfg, **medium_cfg}.items():
         validate_quality_value(name, value)
     buf = bytearray(orig_bytes)
     for name, rel_off, fmt, _, _ in QUALITY_FIELDS:
         if name in ultra_cfg:
-            struct.pack_into(fmt, buf, ULTRA_BASE + rel_off, ultra_cfg[name])
+            struct.pack_into(fmt, buf, (hdr["qs_offset"] + 20) + rel_off, ultra_cfg[name])
         if name in medium_cfg:
-            struct.pack_into(fmt, buf, MEDIUM_BASE + rel_off, medium_cfg[name])
+            struct.pack_into(fmt, buf, (hdr["qs_offset"] + 220) + rel_off, medium_cfg[name])
     if len(buf) != len(orig_bytes):
         raise RuntimeError("globalgamemanagers 补丁后字节长度变化，已中止！")
     verify_ggm_structure(buf)
@@ -1170,9 +1192,11 @@ def patch_ggm(orig_bytes: bytes, ultra_cfg: dict, medium_cfg: dict) -> bytes:
 def diff_within_qs_only(orig_ggm: bytes, live_ggm: bytes) -> bool:
     if len(orig_ggm) != len(live_ggm):
         return False
+    hdr = verify_ggm_structure(orig_ggm)
+    start, end = hdr["qs_offset"], hdr["qs_offset"] + hdr["qs_size"]
     return (
-        orig_ggm[:QS_HEADER_OFF] == live_ggm[:QS_HEADER_OFF]
-        and orig_ggm[QS_HEADER_OFF + QS_OBJ_SIZE :] == live_ggm[QS_HEADER_OFF + QS_OBJ_SIZE :]
+        orig_ggm[:start] == live_ggm[:start]
+        and orig_ggm[end:] == live_ggm[end:]
     )
 
 
@@ -1332,6 +1356,8 @@ def recover_unfinished_txn() -> None:
         raise RuntimeError(
             f"检测到未完成的事务记录 {TXN_FILE.name} 但无法解析 ({err})，已保护现场，请人工核对游戏文件与备份。"
         )
+    if txn.get("client", "cn") != CLIENT:
+        raise RuntimeError("未完成的事务属于其他区服，拒绝覆盖当前客户端。")
     raw_root = txn.get("game_root")
     if not isinstance(raw_root, str) or not raw_root:
         raise RuntimeError("事务记录缺少 game_root，已保护现场，拒绝盲目回滚。")
@@ -1479,6 +1505,7 @@ def commit_two_files_transactional(
             "version": 2,
             "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
             "game_root": str(GAME_ROOT),
+            "client": CLIENT,
             "game_root_id": game_root_identity(GAME_ROOT),
             "pre_boot_exists": pre_boot["exists"],
             "pre_boot_sha256": pre_boot["sha256"],
@@ -1694,6 +1721,7 @@ def cmd_restore(force: bool = False) -> None:
 
 
 def cmd_status() -> None:
+    print(f"  游戏客户端   : {CLIENTS[CLIENT][0]} ({GAME_EXE_NAME})")
     boot_dst = GAME_ROOT / BOOT_CONFIG_REL
     ggm_dst = GAME_ROOT / GGM_REL
 
@@ -1797,17 +1825,17 @@ def cmd_status() -> None:
         return
     ggm_bytes = ggm_dst.read_bytes()
     try:
-        verify_ggm_structure(ggm_bytes)
+        hdr = verify_ggm_structure(ggm_bytes)
     except Exception as exc:
         print(f"  [异常] 无法解析 QualitySettings: {exc}")
         return
     for name, rel_off, fmt, exp_u, exp_m in QUALITY_FIELDS:
-        vu = struct.unpack_from(fmt, ggm_bytes, ULTRA_BASE + rel_off)[0]
-        vm = struct.unpack_from(fmt, ggm_bytes, MEDIUM_BASE + rel_off)[0]
+        vu = struct.unpack_from(fmt, ggm_bytes, (hdr["qs_offset"] + 20) + rel_off)[0]
+        vm = struct.unpack_from(fmt, ggm_bytes, (hdr["qs_offset"] + 220) + rel_off)[0]
         vu_s = f"{vu:.2f}" if (fmt == "<f" and not math.isnan(vu)) else str(vu)
         vm_s = f"{vm:.2f}" if (fmt == "<f" and not math.isnan(vm)) else str(vm)
-        u_changed = struct.pack(fmt, exp_u) != ggm_bytes[ULTRA_BASE + rel_off : ULTRA_BASE + rel_off + struct.calcsize(fmt)]
-        m_changed = struct.pack(fmt, exp_m) != ggm_bytes[MEDIUM_BASE + rel_off : MEDIUM_BASE + rel_off + struct.calcsize(fmt)]
+        u_changed = struct.pack(fmt, exp_u) != ggm_bytes[(hdr["qs_offset"] + 20) + rel_off : (hdr["qs_offset"] + 20) + rel_off + struct.calcsize(fmt)]
+        m_changed = struct.pack(fmt, exp_m) != ggm_bytes[(hdr["qs_offset"] + 220) + rel_off : (hdr["qs_offset"] + 220) + rel_off + struct.calcsize(fmt)]
         mark = " *" if (u_changed or m_changed) else ""
         print(f"  {name:36s}: Ultra {exp_u!s:>7s} -> {vu_s:>7s} | Medium {exp_m!s:>7s} -> {vm_s:>7s}{mark}")
 
@@ -2093,7 +2121,8 @@ def _query_process_image(pid: int) -> str | None:
         k32.CloseHandle(h)
 
 
-def find_running_game_processes(target_exe: str = "azurpromilia.exe") -> list[str]:
+def find_running_game_processes(target_exe: str | None = None) -> list[str]:
+    target_exe = target_exe or GAME_EXE_NAME
     k32 = ctypes.windll.kernel32
     k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
     k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
@@ -2128,6 +2157,17 @@ def is_game_running() -> bool:
 
 
 def resolve_temp_manjuu_dir(temp_root_override: str | None = None) -> tuple[pathlib.Path, str]:
+    if CLIENT == "jp":
+        if JP_CACHE_ROOT is None:
+            raise RuntimeError("请用 --cache-root 指定日服 ShaderProgramCodeCache 的直接父目录；不会默认操作国服缓存。")
+        cache_root = pathlib.Path(os.path.abspath(JP_CACHE_ROOT))
+        if is_our_managed_junction(cache_root, MIGRATED_CACHE_DIR):
+            return cache_root, "命令行/工具箱指定（日服）"
+        if paths_overlap(cache_root, MIGRATED_CACHE_DIR):
+            raise RuntimeError("日服缓存源目录与迁移目标不能相同或互相包含。")
+        if not (cache_root / SHADER_CACHE_REL).is_dir():
+            raise RuntimeError(f"未找到日服 ShaderProgramCodeCache: {cache_root / SHADER_CACHE_REL}")
+        return cache_root, "命令行/工具箱指定（日服）"
     if temp_root_override:
         return pathlib.Path(temp_root_override).expanduser().resolve() / "manjuu", "命令行 --temp-root"
 
@@ -2849,22 +2889,28 @@ def cmd_cache_restore(temp_root_override: str | None = None) -> None:
     cmd_cache_status(temp_root_override)
 
 
+def cmd_launch_nolog() -> None:
+    subprocess.Popen([str(GAME_ROOT / GAME_EXE_NAME), "-nolog"], cwd=str(GAME_ROOT))
+    print(f"已以 -nolog 启动{CLIENTS[CLIENT][0]} {GAME_EXE_NAME}。日志核验前请常规启动并退出一次。")
+
+
 def cmd_locate() -> None:
+    print(f"[Locate] 当前客户端: {CLIENTS[CLIENT][0]} ({GAME_EXE_NAME})")
     print(f"[Locate] 当前生效游戏目录: {GAME_ROOT} ({GAME_ROOT_SOURCE})")
     print(f"[Locate] 缓存迁移目标目录: {MIGRATED_CACHE_DIR}")
-    reg_hits = discover_game_roots_from_registry()
+    reg_hits = discover_game_roots_from_registry(CLIENT)
     print(f"[Locate] 注册表发现总数  : {len(reg_hits)}")
     for p, src in reg_hits:
         print(f"  - {p}  [{src}]")
 
 
 def _run_perf_monitor_subcommand(sub_args: list[str]) -> None:
-    pm_script = MOD_DIR / "perf_monitor.py"
+    pm_script = TOOL_DIR / "perf_monitor.py"
     if not pm_script.is_file():
         print(f"[提示] 未找到性能监控脚本: {pm_script}")
         return
     # Place --game-dir after the subcommand so argparse subparsers cannot overwrite it with None.
-    cmd = [sys.executable, str(pm_script), *sub_args, "--game-dir", str(GAME_ROOT)]
+    cmd = [sys.executable, str(pm_script), *sub_args, "--game-dir", str(GAME_ROOT), "--client", CLIENT]
     subprocess.run(cmd, check=False)
 
 
@@ -2887,11 +2933,13 @@ def _brief_status_line() -> str:
 
 
 def cmd_menu() -> None:
+    global JP_CACHE_ROOT
     while True:
         status_brief = _brief_status_line()
         print("\n" + "=" * 68)
         print("  AzurOptMod 工具箱 — 《蓝色星原：旅谣》本地引擎优化与硬件诊断")
         print("=" * 68)
+        print(f"  客户端   : {CLIENTS[CLIENT][0]} ({GAME_EXE_NAME})")
         print(f"  游戏目录 : {GAME_ROOT} ({GAME_ROOT_SOURCE})")
         print(f"  当前状态 : {status_brief}")
         print("-" * 68)
@@ -2904,10 +2952,11 @@ def cmd_menu() -> None:
         print("  [7] 生成硬件性能 A/B 对比报告与曲线图")
         print("  [8] 查看详细状态 / 客户端更新后重建基线 (--refresh-backup)")
         print("  [9] 手动切换游戏目录")
+        print("  [10] 免日志启动当前客户端 (-nolog)")
         print("  [0] 退出")
         print("-" * 68)
         try:
-            choice = input("请选择操作 [0-9]: ").strip()
+            choice = input("请选择操作 [0-10]: ").strip()
         except (EOFError, KeyboardInterrupt):
             print()
             return
@@ -2931,7 +2980,12 @@ def cmd_menu() -> None:
             elif choice == "4":
                 cmd_verify(None)
             elif choice == "5":
-                print("\n着色器缓存治理（%TEMP%\\manjuu\\AzurPromilia\\ShaderProgramCodeCache）：")
+                if CLIENT == "jp" and JP_CACHE_ROOT is None:
+                    raw_cache = input("请输入日服 ShaderProgramCodeCache 的直接父目录（留空返回）: ").strip().strip('"')
+                    if not raw_cache:
+                        continue
+                    JP_CACHE_ROOT = pathlib.Path(os.path.abspath(os.path.expandvars(raw_cache)))
+                print(f"\n着色器缓存治理（{CLIENTS[CLIENT][0]}）：")
                 print("  [1] 查看当前缓存占用与联接状态")
                 print("  [2] 清理并迁移出 C 盘（NTFS 目录联接至游戏盘）")
                 print("  [3] 仅清理堆积的 .spcb 文件（保留现有联接）")
@@ -2957,13 +3011,15 @@ def cmd_menu() -> None:
                     prof = input("重建基线后要应用的预设 [默认 balanced]: ").strip() or "balanced"
                     cmd_apply(prof, refresh_backup=True)
             elif choice == "9":
-                raw_dir = input("\n请粘贴或拖入新的游戏目录（AzurPromilia 或 AzurPromilia_Game）: ").strip()
+                raw_dir = input("\n请粘贴或拖入新的游戏目录（国服或日服根目录）: ").strip()
                 if raw_dir:
                     new_root, new_src = resolve_game_root(explicit_dir=raw_dir, allow_interactive=False)
                     configure_game_root(new_root, new_src)
                     print(f"[GameDir] 已切换游戏目录至: {GAME_ROOT}")
+            elif choice == "10":
+                cmd_launch_nolog()
             else:
-                print("无效选项，请输入 0-9。")
+                print("无效选项，请输入 0-10。")
         except SystemExit as exc:
             if exc.code not in (None, 0):
                 print(f"\n{exc.code}")
@@ -2985,6 +3041,7 @@ def main() -> None:
         help="显式指定游戏根目录（不指定则自动检查本地目录与 Windows 注册表）",
     )
 
+    common.add_argument("--client", choices=["auto", "cn", "jp"], default=argparse.SUPPRESS, help="区服（默认自动识别）")
     parser = argparse.ArgumentParser(description="Azur Promilia 本地性能优化 Mod 工具", parents=[common])
     sub = parser.add_subparsers(dest="cmd", required=False)
     p_apply = sub.add_parser("apply", parents=[common], help="备份原版并应用优化预设")
@@ -2993,12 +3050,13 @@ def main() -> None:
     p_restore = sub.add_parser("restore", parents=[common], help="无损还原原版文件")
     p_restore.add_argument("--force", action="store_true", help="强制用备份覆盖未知版本的现场文件")
     sub.add_parser("status", parents=[common], help="查看当前生效参数")
+    sub.add_parser("launch-nolog", parents=[common], help="以 -nolog 启动当前区服")
     sub.add_parser("locate", parents=[common], help="检测并打印自动定位到的游戏目录")
     sub.add_parser("menu", parents=[common], help="启动交互式中文工具箱菜单")
     p_verify = sub.add_parser("verify", parents=[common], help="分析最新 Player.log 核验优化是否生效")
     p_verify.add_argument("--log-file", default=None, help="指定自定义 Player.log 路径")
     p_cs = sub.add_parser("cache-status", parents=[common], help="查看着色器缓存占用与联接状态")
-    p_cs.add_argument("--temp-root", default=None, help="显式指定临时目录根路径（默认自动解析 %TEMP%）")
+    p_cs.add_argument("--temp-root", default=None, help="显式指定临时目录根路径（默认自动解析 %%TEMP%%）")
     p_cc = sub.add_parser("cache-clean", parents=[common], help="清理堆积的 .spcb 着色器缓存文件（保留联接）")
     p_cc.add_argument("--temp-root", default=None, help="显式指定临时目录根路径")
     p_cm = sub.add_parser("cache-migrate", parents=[common], help="通过 NTFS 联接将着色器缓存迁移至游戏目录")
@@ -3007,19 +3065,29 @@ def main() -> None:
     p_cm.add_argument("--keep-spcb", action="store_true", help="首次迁移时保留原有 .spcb 文件一并迁移")
     p_cr = sub.add_parser("cache-restore", parents=[common], help="解除 NTFS 联接并恢复默认临时缓存目录")
     p_cr.add_argument("--temp-root", default=None, help="显式指定临时目录根路径")
+    for cache_parser in (p_cs, p_cc, p_cm, p_cr):
+        cache_parser.add_argument("--cache-root", type=pathlib.Path, help="日服 ShaderProgramCodeCache 的直接父目录")
     args = parser.parse_args()
     cmd = args.cmd or "menu"
 
     game_root, source = resolve_game_root(
         explicit_dir=getattr(args, "game_dir", None),
-        allow_interactive=(cmd == "menu"),
+        allow_interactive=sys.stdin.isatty(),
+        client=getattr(args, "client", "auto"),
     )
-    configure_game_root(game_root, source)
+    configure_game_root(game_root, source, client=getattr(args, "client", "auto"))
+    global JP_CACHE_ROOT
+    if getattr(args, "cache_root", None) is not None:
+        if CLIENT != "jp" or args.temp_root:
+            parser.error("--cache-root 仅用于日服，不能与 --temp-root 同用。")
+        JP_CACHE_ROOT = pathlib.Path(os.path.abspath(args.cache_root.expanduser()))
     if cmd not in ("menu", "locate", "status"):
         print(f"[GameDir] 已定位游戏目录: {GAME_ROOT} ({GAME_ROOT_SOURCE})")
 
     if cmd == "menu":
         cmd_menu()
+    elif cmd == "launch-nolog":
+        cmd_launch_nolog()
     elif cmd == "locate":
         cmd_locate()
     elif cmd == "apply":
@@ -3046,4 +3114,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (RuntimeError, OSError) as exc:
+        raise SystemExit(f"[错误] {exc}")

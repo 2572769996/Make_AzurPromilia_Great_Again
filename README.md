@@ -2,6 +2,29 @@
 
 《蓝色星原：旅谣》PC 客户端本地引擎参数优化、临时目录着色器缓存治理与硬件性能诊断工具箱（支持**任意目录解压 + Windows 注册表自动定位游戏**、一键开关、日志生效核验与 SHA-256 无损还原）。
 
+## 日服支持与自动定位（本分支）
+
+本分支在 v0.0.4 上增加日服支持，保留 `performance`、`balanced`、`quality` 三档和现有监控。支持国服 `AzurPromilia.exe` / `AzurPromilia_Data` 与日服 `AzurPromiliaJP.exe` / `AzurPromiliaJP_Data`；日服日志自动使用 `LocalLow/YostarJP/AzurPromiliaJP/Player.log`。下文旧版测试数据来自国服，不代表日服实测性能。
+
+1. 将本分支的 `AzurOptMod` 解压到任意目录，运行 `AzurOptMod工具箱.bat`。无需手动复制到游戏目录；注册表自动识别国服卸载项、日本启动器卸载项和 Windows 执行记录，支持启动器旁的 `AZUPRO_JP` 游戏目录。
+2. 自动显示目标区服和路径；多安装时选择编号，`0` 取消。找不到时可拖入或粘贴游戏目录。工具箱 `[9]` 随时切换游戏目录，日志、监控和缓存目标随之切换；`[10]` 免日志启动当前客户端。
+3. `一键开启优化(平衡档).bat` 和 `一键卸载并还原原版.bat` 也使用同一套定位逻辑。三个 BAT 均可从命令行传入 `--game-dir` / `--client`。
+
+```powershell
+py -3 AzurOptMod\mod_tool.py locate
+py -3 AzurOptMod\mod_tool.py status --client jp
+py -3 AzurOptMod\mod_tool.py apply --profile balanced --client jp
+py -3 AzurOptMod\mod_tool.py restore --game-dir "D:\YostarGames\AZUPRO_JP"
+```
+
+`--game-dir` / `--client` 可放在子命令之前或之后；也支持环境变量 `AZUR_GAME_DIR`。显式路径不存在时会停止，不会改用旁边的另一个安装目录。每个候选均核对可执行文件与对应 Data 目录；同一目录含两种客户端时需明确 `--client cn/jp`。
+
+国服备份沿用工具目录的旧位置；日服备份、事务和安装记录独立存放在 `<工具目录>/clients/jp/<安装目录标识>/`，避免与国服混用。QualitySettings 根据文件对象表定位，不依赖国服绝对偏移，仍保留 v0.0.4 的布局、原值、边界和提交前哈希检查。
+
+**日服缓存必须指定真实位置。** 工具箱 `[5]` 会询问 `ShaderProgramCodeCache` 的直接父目录，CLI 则添加 `--cache-root "实际父目录"`；迁移目标是游戏目录下的 `AzurOptMod_ShaderCache_JP`。未指定时停止操作，不默认使用国服 `%TEMP%/manjuu`。
+
+测试：`py -3 -B -m unittest discover -v`。核心工具不新增依赖；监控沿用上游 `psutil`，未安装时仅跳过监控专用测试。已用实际日服原版配置副本验证三档安装与无损还原；游戏内性能收益及 Mimalloc 生效需运行后另行核验。
+
 ## ⚠️ 免责声明 / Disclaimer
 
 > [!WARNING]
@@ -81,7 +104,7 @@
 
 ## 快速使用（Windows 10/11 + Python 3.10+）
 
-1. 前往 [Releases](https://github.com/wakin721/Make_AzurPromilia_Great_Again/releases) 下载 **`AzurOptMod-v0.0.4.zip`**。
+1. 日服请使用本分支源码中的 `AzurOptMod` 或本分支适配包；上游 `AzurOptMod-v0.0.4.zip` 不包含本分支的日服改动。
 2. 将 `AzurOptMod` 文件夹解压到**桌面或任意目录**（无需放进游戏目录）：
    ```text
    AzurOptMod/

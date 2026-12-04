@@ -11,3 +11,6 @@
 *.pyc
 *.orig
 *.tmp
+
+# Per-installation JP runtime data
+/AzurOptMod/clients/

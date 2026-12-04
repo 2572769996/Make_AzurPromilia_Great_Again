@@ -37,7 +37,6 @@ MJLOG_DIR = GAME_ROOT / "PersistentDataPath" / "Log"
 sys.path.insert(0, str(SCRIPT_DIR))
 import mod_tool  # noqa: E402
 
-PROCESS_NAME = "azurpromilia.exe"
 CSV_FIELDS = [
     "ts_epoch",
     "ts_local",
@@ -1243,7 +1242,7 @@ def find_game_process(game_root: pathlib.Path | None = None) -> psutil.Process |
     for proc in psutil.process_iter(["pid", "name", "exe"]):
         try:
             name = (proc.info.get("name") or "").lower()
-            if name == PROCESS_NAME:
+            if name == mod_tool.GAME_EXE_NAME.lower():
                 matches.append(proc)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
@@ -1253,12 +1252,8 @@ def find_game_process(game_root: pathlib.Path | None = None) -> psutil.Process |
         rooted = [p for p in matches if _exe_under_root(p.info.get("exe") or "", game_root)]
         if rooted:
             return rooted[0]
-        if len(matches) > 1:
-            print(
-                f"[Monitor] 发现 {len(matches)} 个 AzurPromilia.exe，但均不在指定游戏目录 "
-                f"{game_root} 下；为避免抓错安装实例已忽略。"
-            )
-            return None
+        print(f"[Monitor] 发现 {len(matches)} 个 {mod_tool.GAME_EXE_NAME}，均不在指定游戏目录 {game_root} 下，已忽略。")
+        return None
     return matches[0]
 
 
@@ -1947,10 +1942,10 @@ def cmd_record(
             )
             if idle_vram_mib is not None:
                 print(f"[Monitor] 空闲基线显存: {idle_vram_mib:.0f} MiB。现在请启动游戏，"
-                      "检测到 AzurPromilia.exe 后自动开始采集（Ctrl+C 取消）...")
+                      f"检测到 {mod_tool.GAME_EXE_NAME} 后自动开始采集（Ctrl+C 取消）...")
             else:
                 print("[Monitor] 未能采集到空闲显存基线；本轮游戏净显存增量将记为 N/A。"
-                      "现在请启动游戏，检测到 AzurPromilia.exe 后自动开始采集（Ctrl+C 取消）...")
+                      f"现在请启动游戏，检测到 {mod_tool.GAME_EXE_NAME} 后自动开始采集（Ctrl+C 取消）...")
             while proc is None and not stop_flag:
                 time.sleep(0.5)
                 proc = find_game_process(game_root)
@@ -1971,7 +1966,7 @@ def cmd_record(
         summary_path = BENCH_DIR / f"{base_name}.summary.json"
         ft_csv_path_obj = BENCH_DIR / f"{base_name}.frametimes.csv"
 
-        print(f"[Monitor] 已附着 AzurPromilia.exe (PID={proc.pid}) -> 正在每 {interval:.2f}s 采集一次，"
+        print(f"[Monitor] 已附着 {mod_tool.GAME_EXE_NAME} (PID={proc.pid}) -> 正在每 {interval:.2f}s 采集一次，"
               "游戏退出或手动停止后自动生成报告...")
 
         psutil.cpu_percent(interval=None)
@@ -2739,10 +2734,12 @@ def main() -> int:
         help="显式指定游戏根目录（可放在子命令前后）",
     )
 
+    common.add_argument("--client", choices=["auto", "cn", "jp"], default="auto", help="客户端区服")
+    sub_common.add_argument("--client", choices=["auto", "cn", "jp"], default=argparse.SUPPRESS, help="客户端区服")
     parser = argparse.ArgumentParser(description="AzurOptMod CPU/RAM/GPU 硬件监控与对比工具", parents=[common])
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_rec = sub.add_parser("record", parents=[sub_common], help="监控 AzurPromilia.exe 直至退出并保存 CSV + 汇总")
+    p_rec = sub.add_parser("record", parents=[sub_common], help="监控所选区服客户端直至退出并保存 CSV + 汇总")
     p_rec.add_argument("--label", default=None, help="自定义标签（默认自动识别当前 Mod 状态）")
     p_rec.add_argument("--interval", type=_interval_arg, default=0.5, help="采样间隔（秒，>=0.05，默认 0.5）")
     p_rec.add_argument("--max-seconds", type=_max_seconds_arg, default=None, help="可选最大采样秒数")
@@ -2758,8 +2755,8 @@ def main() -> int:
 
     args = parser.parse_args()
     if args.cmd == "record":
-        game_root, source = mod_tool.resolve_game_root(explicit_dir=args.game_dir, allow_interactive=False)
-        mod_tool.configure_game_root(game_root, source)
+        game_root, source = mod_tool.resolve_game_root(explicit_dir=args.game_dir, allow_interactive=False, client=args.client)
+        mod_tool.configure_game_root(game_root, source, client=args.client)
         global GAME_ROOT, MJLOG_DIR
         GAME_ROOT = game_root
         MJLOG_DIR = GAME_ROOT / "PersistentDataPath" / "Log"
