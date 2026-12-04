@@ -19,6 +19,7 @@ import time
 import winreg
 
 GAME_ROOT = pathlib.Path(__file__).resolve().parent.parent
+GAME_ROOT_SOURCE = "脚本父目录"
 MOD_DIR = pathlib.Path(__file__).resolve().parent
 BACKUP_DIR = MOD_DIR / "backup"
 STATE_FILE = MOD_DIR / "state.json"
@@ -31,6 +32,250 @@ SHADER_CACHE_REL = pathlib.Path("AzurPromilia/ShaderProgramCodeCache")
 
 BOOT_CONFIG_REL = pathlib.Path("AzurPromilia_Data/boot.config")
 GGM_REL = pathlib.Path("AzurPromilia_Data/globalgamemanagers")
+GAME_EXE_NAME = "AzurPromilia.exe"
+
+
+def is_valid_game_root(path: pathlib.Path) -> bool:
+    try:
+        return (
+            path.is_dir()
+            and (path / GAME_EXE_NAME).is_file()
+            and (path / BOOT_CONFIG_REL).is_file()
+            and (path / GGM_REL).is_file()
+        )
+    except OSError:
+        return False
+
+
+def _clean_registry_path(raw: str) -> str:
+    text = raw.strip()
+    if not text:
+        return ""
+    if text.startswith('"'):
+        end_q = text.find('"', 1)
+        if end_q > 1:
+            text = text[1:end_q]
+    else:
+        m_exe = re.search(r"^(.*?\.(?:exe|lnk))(?:\s|,|$)", text, re.IGNORECASE)
+        if m_exe:
+            text = m_exe.group(1)
+    for suffix in (".FriendlyAppName", ".ApplicationCompany"):
+        if text.endswith(suffix):
+            text = text[: -len(suffix)]
+    if "," in text and text.rsplit(",", 1)[1].lstrip("-").isdigit():
+        text = text.rsplit(",", 1)[0]
+    return text.strip().strip('"')
+
+
+def _expand_game_root_candidates(raw_path: str) -> list[pathlib.Path]:
+    cleaned = _clean_registry_path(raw_path)
+    if not cleaned:
+        return []
+    p = pathlib.Path(cleaned)
+    base_dirs: list[pathlib.Path] = []
+    if p.suffix.lower() in (".exe", ".lnk", ".ico", ".dll"):
+        base_dirs.append(p.parent)
+        if p.parent.parent != p.parent:
+            base_dirs.append(p.parent.parent)
+    else:
+        base_dirs.append(p)
+        if p.parent != p:
+            base_dirs.append(p.parent)
+
+    out: list[pathlib.Path] = []
+    for bd in base_dirs:
+        out.append(bd)
+        out.append(bd / "AzurPromilia_Game")
+    return out
+
+
+def discover_game_roots_from_registry() -> list[tuple[pathlib.Path, str]]:
+    """Discover valid AzurPromilia_Game directories from Windows Registry."""
+    results: list[tuple[pathlib.Path, str]] = []
+    seen: set[str] = set()
+
+    def _try_add(candidate: pathlib.Path, source: str) -> None:
+        if not is_valid_game_root(candidate):
+            return
+        try:
+            resolved = candidate.resolve()
+            norm = os.path.normcase(os.path.realpath(str(resolved)))
+        except OSError:
+            return
+        if norm not in seen:
+            seen.add(norm)
+            results.append((resolved, source))
+
+    # 1. Official Uninstall keys (HKLM 64-bit, HKLM 32-bit, HKCU)
+    uninstall_roots = [
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", winreg.KEY_READ | winreg.KEY_WOW64_64KEY, "HKLM\\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", winreg.KEY_READ | winreg.KEY_WOW64_32KEY, "HKLM32\\Uninstall"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", winreg.KEY_READ, "HKCU\\Uninstall"),
+    ]
+    for hive, subkey, access, label in uninstall_roots:
+        try:
+            with winreg.OpenKey(hive, subkey, 0, access) as root_k:
+                idx = 0
+                while True:
+                    try:
+                        child_name = winreg.EnumKey(root_k, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    try:
+                        with winreg.OpenKey(root_k, child_name, 0, access) as ck:
+                            vals: dict[str, str] = {}
+                            for vname in ("DisplayName", "Publisher", "InstallLocation", "DisplayIcon", "UninstallString"):
+                                try:
+                                    v, _ = winreg.QueryValueEx(ck, vname)
+                                    if isinstance(v, str):
+                                        vals[vname] = v
+                                except OSError:
+                                    pass
+                            blob = " ".join([child_name, vals.get("DisplayName", ""), vals.get("Publisher", ""), vals.get("InstallLocation", "")]).lower()
+                            if any(tok in blob for tok in ("azurpromilia", "蓝色星原", "旅谣", "蛮奈", "蛮啾", "manjuu")):
+                                for vname in ("InstallLocation", "DisplayIcon", "UninstallString"):
+                                    raw_v = vals.get(vname, "")
+                                    if not raw_v:
+                                        continue
+                                    for cand in _expand_game_root_candidates(raw_v):
+                                        _try_add(cand, f"注册表卸载项 ({label}\\{child_name})")
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+    # 2. User-level Windows execution / GPU preference traces (covers custom game dir separate from launcher)
+    trace_keys = [
+        (winreg.HKEY_CURRENT_USER, r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache", "注册表 MuiCache"),
+        (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store", "注册表 AppCompatFlags"),
+        (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\DirectX\UserGpuPreferences", "注册表 DirectX"),
+    ]
+    for hive, subkey, label in trace_keys:
+        try:
+            with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ) as rk:
+                idx = 0
+                while True:
+                    try:
+                        vname, _, _ = winreg.EnumValue(rk, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    if isinstance(vname, str) and "azurpromilia.exe" in vname.lower():
+                        for cand in _expand_game_root_candidates(vname):
+                            _try_add(cand, label)
+        except OSError:
+            continue
+
+    return results
+
+
+def configure_game_root(game_root: pathlib.Path, source: str) -> None:
+    global GAME_ROOT, GAME_ROOT_SOURCE, MIGRATED_CACHE_DIR
+    GAME_ROOT = game_root.resolve()
+    GAME_ROOT_SOURCE = source
+
+    # Keep legacy MOD_DIR/ShaderCache_Manjuu when running inside the game directory or if already active/present;
+    # otherwise place migrated shader cache on the game's drive to genuinely free C:\ space.
+    legacy_cache = MOD_DIR / "ShaderCache_Manjuu"
+    inside_game = False
+    try:
+        MOD_DIR.resolve().relative_to(GAME_ROOT)
+        inside_game = True
+    except ValueError:
+        inside_game = False
+
+    if inside_game or legacy_cache.exists():
+        MIGRATED_CACHE_DIR = legacy_cache
+    else:
+        MIGRATED_CACHE_DIR = GAME_ROOT / "AzurOptMod_ShaderCache"
+
+
+def resolve_game_root(
+    explicit_dir: str | None = None,
+    allow_interactive: bool = False,
+) -> tuple[pathlib.Path, str]:
+    # 1. Explicit CLI --game-dir or AZUR_GAME_DIR environment variable
+    raw_explicit = explicit_dir or os.environ.get("AZUR_GAME_DIR")
+    if raw_explicit:
+        for cand in _expand_game_root_candidates(raw_explicit):
+            if is_valid_game_root(cand):
+                src = "命令行 --game-dir" if explicit_dir else "环境变量 AZUR_GAME_DIR"
+                return cand.resolve(), src
+        raise SystemExit(
+            f"[错误] 指定的游戏目录无效: {raw_explicit}\n"
+            f"请确认该目录（或其子目录 AzurPromilia_Game）包含 {GAME_EXE_NAME} 与 {BOOT_CONFIG_REL}。"
+        )
+
+    # 2. Adjacent local placement (backward compatible with AzurPromilia_Game\AzurOptMod\)
+    for cand, label in (
+        (MOD_DIR.parent, "脚本父目录"),
+        (MOD_DIR.parent / "AzurPromilia_Game", "脚本同级 AzurPromilia_Game"),
+    ):
+        if is_valid_game_root(cand):
+            return cand.resolve(), label
+
+    # 3. Previously saved game_root in state.json (if still valid)
+    saved_root: pathlib.Path | None = None
+    if STATE_FILE.exists():
+        try:
+            st = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            sr = st.get("game_root")
+            if isinstance(sr, str) and sr:
+                sp = pathlib.Path(sr)
+                if is_valid_game_root(sp):
+                    saved_root = sp.resolve()
+        except Exception:
+            pass
+
+    # 4. Windows Registry auto-discovery
+    reg_hits = discover_game_roots_from_registry()
+    if saved_root is not None:
+        saved_norm = os.path.normcase(os.path.realpath(str(saved_root)))
+        if not any(os.path.normcase(os.path.realpath(str(p))) == saved_norm for p, _ in reg_hits):
+            reg_hits.insert(0, (saved_root, "上次记录目录 (state.json)"))
+        elif len(reg_hits) == 1:
+            return reg_hits[0]
+        else:
+            return saved_root, "上次记录目录 (state.json)"
+
+    if len(reg_hits) == 1:
+        return reg_hits[0]
+
+    if len(reg_hits) > 1:
+        if allow_interactive and sys.stdin.isatty():
+            print("\n[GameDir] 在注册表中发现多个《蓝色星原：旅谣》安装目录，请选择：")
+            for idx, (p, src) in enumerate(reg_hits, 1):
+                print(f"  [{idx}] {p}  ({src})")
+            while True:
+                ans = input("请输入编号（默认 1）: ").strip() or "1"
+                if ans.isdigit() and 1 <= int(ans) <= len(reg_hits):
+                    return reg_hits[int(ans) - 1]
+                print("输入无效，请重新输入。")
+        lines = "\n".join(f"  - {p}  ({src})" for p, src in reg_hits)
+        raise SystemExit(
+            f"[错误] 检测到多个游戏安装目录，请使用 --game-dir 显式指定目标：\n{lines}"
+        )
+
+    if allow_interactive and sys.stdin.isatty():
+        print("\n[GameDir] 未在本地邻近目录或注册表中自动找到《蓝色星原：旅谣》。")
+        print("请直接将游戏根目录（AzurPromilia 或 AzurPromilia_Game）拖入窗口并按回车：")
+        while True:
+            raw_in = input("游戏目录路径 (留空退出): ").strip()
+            if not raw_in:
+                raise SystemExit("已取消。")
+            for cand in _expand_game_root_candidates(raw_in):
+                if is_valid_game_root(cand):
+                    return cand.resolve(), "手动输入路径"
+            print(f"该目录未包含 {GAME_EXE_NAME} 与 {BOOT_CONFIG_REL}，请重新输入。")
+
+    raise SystemExit(
+        "[错误] 未能自动定位《蓝色星原：旅谣》游戏目录（已检查脚本父目录与 Windows 注册表）。\n"
+        "解决方法：\n"
+        "  1. 使用参数 --game-dir \"D:\\Games\\AzurPromilia\\AzurPromilia_Game\" 指定路径；\n"
+        "  2. 或运行 AzurOptMod工具箱.bat 手动输入/拖入游戏目录；\n"
+        "  3. 或将 AzurOptMod 文件夹放入 AzurPromilia_Game\\ 根目录。"
+    )
 
 FILE_ATTRIBUTE_READONLY = 0x1
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
@@ -81,7 +326,7 @@ BASE_BOOT_DYNAMIC = {
     "memorysetup-gfx-main-allocator-block-size": "67108864",
     "memorysetup-gfx-thread-allocator-block-size": "33554432",
     "memorysetup-typetree-allocator-block-size": "8388608",
-    "memorysetup-temp-allocator-size-main": "16777216",
+    "memorysetup-temp-allocator-size-main": "33554432",
     "memorysetup-job-temp-allocator-block-size": "16777216",
     "memorysetup-job-temp-allocator-block-size-background": "8388608",
     "memorysetup-temp-allocator-size-preload-manager": "4194304",
@@ -166,22 +411,17 @@ PROFILES = {
         },
     },
     "fps_max": {
-        "description": "v0.0.2 帧率优先档：8 GiB 全相机流送 + 64 MB 上传 + 全分配器扩容，收紧远景地形以换取最高帧率",
+        "description": "帧率优先档沿用场景地形设置和原版 2 ms 上传预算，使用 64 MB 上传缓冲区",
         "boot_config": BASE_BOOT_DYNAMIC,
         "ultra": {
             "anisotropicTextures": 2,
             "lodBias": 1.0,
             "streamingMipmapsAddAllCameras": 1,
             "streamingMipmapsMemoryBudget": 8192.0,
-            "streamingMipmapsRenderersPerFrame": 384,
+            "streamingMipmapsRenderersPerFrame": 768,
             "streamingMipmapsMaxLevelReduction": 1,
             "streamingMipmapsMaxFileIORequests": 1024,
-            "asyncUploadTimeSlice": 6,
             "asyncUploadBufferSize": 64,
-            "terrainQualityOverrides": 255,
-            "terrainDetailDistance": 100.0,
-            "terrainBillboardStart": 100.0,
-            "terrainFadeLength": 20.0,
         },
         "medium": {
             "anisotropicTextures": 2,
@@ -191,12 +431,7 @@ PROFILES = {
             "streamingMipmapsRenderersPerFrame": 256,
             "streamingMipmapsMaxLevelReduction": 1,
             "streamingMipmapsMaxFileIORequests": 1024,
-            "asyncUploadTimeSlice": 6,
             "asyncUploadBufferSize": 64,
-            "terrainQualityOverrides": 255,
-            "terrainDetailDistance": 90.0,
-            "terrainBillboardStart": 80.0,
-            "terrainFadeLength": 15.0,
         },
     },
     "max_distance": {
@@ -759,8 +994,9 @@ def recover_unfinished_txn() -> None:
     print("[Txn Recovery] 检测到上次操作异常中断，正在回滚至事务前状态...")
     rb_boot = TXN_ROLLBACK_DIR / "boot.config.pre"
     rb_ggm = TXN_ROLLBACK_DIR / "globalgamemanagers.pre"
-    boot_dst = GAME_ROOT / BOOT_CONFIG_REL
-    ggm_dst = GAME_ROOT / GGM_REL
+    txn_root = pathlib.Path(txn["game_root"]) if isinstance(txn.get("game_root"), str) and txn.get("game_root") else GAME_ROOT
+    boot_dst = txn_root / BOOT_CONFIG_REL
+    ggm_dst = txn_root / GGM_REL
     if rb_boot.exists() and rb_ggm.exists():
         pre_boot = rb_boot.read_bytes()
         pre_ggm = rb_ggm.read_bytes()
@@ -797,6 +1033,7 @@ def commit_two_files_transactional(
         TXN_FILE,
         {
             "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "game_root": str(GAME_ROOT),
             "pre_boot_sha256": sha256_bytes(pre_boot_bytes),
             "pre_ggm_sha256": sha256_bytes(pre_ggm_bytes),
             "target_boot_sha256": new_boot_sha,
@@ -896,6 +1133,7 @@ def cmd_apply(profile_name: str, refresh_backup: bool = False) -> None:
         new_state = {
             "installed": True,
             "profile": profile_name,
+            "game_root": str(GAME_ROOT),
             "applied_at": datetime.datetime.fromtimestamp(now_ts).isoformat(timespec="seconds"),
             "applied_at_ts": now_ts,
             "boot_sha256": sha256_bytes(new_boot_bytes),
@@ -928,6 +1166,7 @@ def cmd_restore(force: bool = False) -> None:
         restored_state = {
             "installed": False,
             "profile": None,
+            "game_root": str(GAME_ROOT),
             "restored_at": datetime.datetime.fromtimestamp(now_ts).isoformat(timespec="seconds"),
             "restored_at_ts": now_ts,
             "orig_meta": meta,
@@ -986,6 +1225,7 @@ def cmd_status() -> None:
         live_summary = "原版备份校验异常"
 
     print("\n=== AzurOptMod 当前状态 ===")
+    print(f"  目标游戏目录 : {GAME_ROOT} ({GAME_ROOT_SOURCE})")
     print(f"  磁盘实测状态 : {live_summary}")
     if state_err:
         print(f"  历史安装记录 : 状态文件异常 ({state_err})")
@@ -1784,49 +2024,199 @@ def cmd_cache_restore(temp_root_override: str | None = None) -> None:
     cmd_cache_status(temp_root_override)
 
 
+def cmd_locate() -> None:
+    print(f"[Locate] 当前生效游戏目录: {GAME_ROOT} ({GAME_ROOT_SOURCE})")
+    print(f"[Locate] 缓存迁移目标目录: {MIGRATED_CACHE_DIR}")
+    reg_hits = discover_game_roots_from_registry()
+    print(f"[Locate] 注册表发现总数  : {len(reg_hits)}")
+    for p, src in reg_hits:
+        print(f"  - {p}  [{src}]")
+
+
+def _run_perf_monitor_subcommand(sub_args: list[str]) -> None:
+    pm_script = MOD_DIR / "perf_monitor.py"
+    if not pm_script.is_file():
+        print(f"[提示] 未找到性能监控脚本: {pm_script}")
+        return
+    cmd = [sys.executable, str(pm_script), "--game-dir", str(GAME_ROOT), *sub_args]
+    subprocess.run(cmd, check=False)
+
+
+def _brief_status_line() -> str:
+    try:
+        loaded = load_and_verify_backup()
+        if loaded is None:
+            return "原版 / 尚未创建备份"
+        meta, orig_boot, orig_ggm = loaded
+        state, _ = safe_load_json(STATE_FILE)
+        cls = classify_live_files(meta, orig_boot, orig_ggm, GAME_ROOT / BOOT_CONFIG_REL, GAME_ROOT / GGM_REL, state)
+        ov = cls["overall"]
+        if ov == "stock":
+            return "原版 / 未启用"
+        if ov.startswith("profile:"):
+            return f"已启用 ({ov.split(':', 1)[1]})"
+        return ov
+    except Exception as exc:
+        return f"状态异常 ({exc})"
+
+
+def cmd_menu() -> None:
+    while True:
+        status_brief = _brief_status_line()
+        print("\n" + "=" * 68)
+        print("  AzurOptMod 工具箱 — 《蓝色星原：旅谣》本地引擎优化与硬件诊断")
+        print("=" * 68)
+        print(f"  游戏目录 : {GAME_ROOT} ({GAME_ROOT_SOURCE})")
+        print(f"  当前状态 : {status_brief}")
+        print("-" * 68)
+        print("  [1] 开启 / 更新优化 Mod（Mimalloc 极速档 — 强烈推荐）")
+        print("  [2] 切换其他优化预设（均衡档 / 帧率优先档 / 极致视距档）")
+        print("  [3] 一键卸载并还原原版（SHA-256 无损还原）")
+        print("  [4] 检验 Player.log 优化生效情况 (verify)")
+        print("  [5] C盘着色器缓存治理（查看 / 迁移出C盘 / 仅清理 / 还原）")
+        print("  [6] 性能监控采集（CPU / 内存 / GPU / 后台抢核进程）")
+        print("  [7] 生成硬件性能 A/B 对比报告与曲线图")
+        print("  [8] 查看详细状态 / 客户端更新后重建基线 (--refresh-backup)")
+        print("  [9] 手动切换游戏目录")
+        print("  [0] 退出")
+        print("-" * 68)
+        try:
+            choice = input("请选择操作 [0-9]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+
+        try:
+            if choice == "0":
+                return
+            elif choice == "1":
+                cmd_apply("mimalloc", refresh_backup=False)
+            elif choice == "2":
+                print("\n可选预设：")
+                print("  [1] mimalloc     - 无锁 Mimalloc 极速档（推荐，实测最高帧率）")
+                print("  [2] balanced     - 均衡优化档（原生 dynamic 256 桶块 + 8 GiB 流送）")
+                print("  [3] fps_max      - 帧率优先档（收紧远景地形换帧率）")
+                print("  [4] max_distance - 极致视距档（16 GB 显存，10 GiB 预算 + 128 MB 上传）")
+                sub_c = input("请输入预设编号 [1-4，留空返回]: ").strip()
+                mapping = {"1": "mimalloc", "2": "balanced", "3": "fps_max", "4": "max_distance"}
+                if sub_c in mapping:
+                    cmd_apply(mapping[sub_c], refresh_backup=False)
+            elif choice == "3":
+                cmd_restore(force=False)
+            elif choice == "4":
+                cmd_verify(None)
+            elif choice == "5":
+                print("\n着色器缓存治理（%TEMP%\\manjuu\\AzurPromilia\\ShaderProgramCodeCache）：")
+                print("  [1] 查看当前缓存占用与联接状态")
+                print("  [2] 清理并迁移出 C 盘（NTFS 目录联接至游戏盘）")
+                print("  [3] 仅清理堆积的 .spcb 文件（保留现有联接）")
+                print("  [4] 解除联接并还原回 C 盘原位置")
+                sub_c = input("请输入编号 [1-4，留空返回]: ").strip()
+                if sub_c == "1":
+                    cmd_cache_status(None)
+                elif sub_c == "2":
+                    cmd_cache_migrate(clean_existing_junction=True, keep_spcb=False, temp_root_override=None)
+                elif sub_c == "3":
+                    cmd_cache_clean(None)
+                elif sub_c == "4":
+                    cmd_cache_restore(None)
+            elif choice == "6":
+                print("\n[提示] 监控启动后，请照常从官方启动器点「开始游戏」，退出游戏后自动汇总。")
+                _run_perf_monitor_subcommand(["record"])
+            elif choice == "7":
+                _run_perf_monitor_subcommand(["compare"])
+            elif choice == "8":
+                cmd_status()
+                ans = input("\n如游戏已更新并需归档旧备份重建基线，请输入 R（直接回车返回）: ").strip().lower()
+                if ans == "r":
+                    prof = input("重建基线后要应用的预设 [默认 mimalloc]: ").strip() or "mimalloc"
+                    cmd_apply(prof, refresh_backup=True)
+            elif choice == "9":
+                raw_dir = input("\n请粘贴或拖入新的游戏目录（AzurPromilia 或 AzurPromilia_Game）: ").strip()
+                if raw_dir:
+                    new_root, new_src = resolve_game_root(explicit_dir=raw_dir, allow_interactive=False)
+                    configure_game_root(new_root, new_src)
+                    print(f"[GameDir] 已切换游戏目录至: {GAME_ROOT}")
+            else:
+                print("无效选项，请输入 0-9。")
+        except SystemExit as exc:
+            if exc.code not in (None, 0):
+                print(f"\n{exc.code}")
+        except Exception as exc:
+            print(f"\n[错误] {exc}")
+
+        try:
+            input("\n按回车键返回主菜单...")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Azur Promilia 本地性能优化 Mod 工具")
-    sub = parser.add_subparsers(dest="cmd", required=True)
-    p_apply = sub.add_parser("apply", help="备份原版并应用优化预设")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--game-dir",
+        default=None,
+        help="显式指定游戏根目录（不指定则自动检查本地目录与 Windows 注册表）",
+    )
+
+    parser = argparse.ArgumentParser(description="Azur Promilia 本地性能优化 Mod 工具", parents=[common])
+    sub = parser.add_subparsers(dest="cmd", required=False)
+    p_apply = sub.add_parser("apply", parents=[common], help="备份原版并应用优化预设")
     p_apply.add_argument("--profile", default="balanced", choices=list(PROFILES.keys()))
     p_apply.add_argument("--refresh-backup", action="store_true", help="游戏更新后归档旧备份并用新版原版文件重建基线")
-    p_restore = sub.add_parser("restore", help="无损还原原版文件")
+    p_restore = sub.add_parser("restore", parents=[common], help="无损还原原版文件")
     p_restore.add_argument("--force", action="store_true", help="强制用备份覆盖未知版本的现场文件")
-    sub.add_parser("status", help="查看当前生效参数")
-    p_verify = sub.add_parser("verify", help="分析最新 Player.log 核验优化是否生效")
+    sub.add_parser("status", parents=[common], help="查看当前生效参数")
+    sub.add_parser("locate", parents=[common], help="检测并打印自动定位到的游戏目录")
+    sub.add_parser("menu", parents=[common], help="启动交互式中文工具箱菜单")
+    p_verify = sub.add_parser("verify", parents=[common], help="分析最新 Player.log 核验优化是否生效")
     p_verify.add_argument("--log-file", default=None, help="指定自定义 Player.log 路径")
-    p_cs = sub.add_parser("cache-status", help="查看着色器缓存占用与联接状态")
+    p_cs = sub.add_parser("cache-status", parents=[common], help="查看着色器缓存占用与联接状态")
     p_cs.add_argument("--temp-root", default=None, help="显式指定临时目录根路径（默认自动解析 %TEMP%）")
-    p_cc = sub.add_parser("cache-clean", help="清理堆积的 .spcb 着色器缓存文件（保留联接）")
+    p_cc = sub.add_parser("cache-clean", parents=[common], help="清理堆积的 .spcb 着色器缓存文件（保留联接）")
     p_cc.add_argument("--temp-root", default=None, help="显式指定临时目录根路径")
-    p_cm = sub.add_parser("cache-migrate", help="通过 NTFS 联接将着色器缓存迁移至游戏目录")
+    p_cm = sub.add_parser("cache-migrate", parents=[common], help="通过 NTFS 联接将着色器缓存迁移至游戏目录")
     p_cm.add_argument("--temp-root", default=None, help="显式指定临时目录根路径")
     p_cm.add_argument("--clean", action="store_true", help="若联接已存在，仍顺带清理现有 .spcb 文件")
     p_cm.add_argument("--keep-spcb", action="store_true", help="首次迁移时保留原有 .spcb 文件一并迁移")
-    p_cr = sub.add_parser("cache-restore", help="解除 NTFS 联接并恢复默认临时缓存目录")
+    p_cr = sub.add_parser("cache-restore", parents=[common], help="解除 NTFS 联接并恢复默认临时缓存目录")
     p_cr.add_argument("--temp-root", default=None, help="显式指定临时目录根路径")
     args = parser.parse_args()
+    cmd = args.cmd or "menu"
 
-    if args.cmd == "apply":
+    game_root, source = resolve_game_root(
+        explicit_dir=args.game_dir,
+        allow_interactive=(cmd == "menu"),
+    )
+    configure_game_root(game_root, source)
+    if cmd not in ("menu", "locate", "status"):
+        print(f"[GameDir] 已定位游戏目录: {GAME_ROOT} ({GAME_ROOT_SOURCE})")
+
+    if cmd == "menu":
+        cmd_menu()
+    elif cmd == "locate":
+        cmd_locate()
+    elif cmd == "apply":
         cmd_apply(args.profile, refresh_backup=args.refresh_backup)
-    elif args.cmd == "restore":
+    elif cmd == "restore":
         cmd_restore(force=args.force)
-    elif args.cmd == "status":
+    elif cmd == "status":
         cmd_status()
-    elif args.cmd == "verify":
+    elif cmd == "verify":
         rc = cmd_verify(pathlib.Path(args.log_file) if args.log_file else None)
         raise SystemExit(rc)
-    elif args.cmd == "cache-status":
+    elif cmd == "cache-status":
         cmd_cache_status(temp_root_override=args.temp_root)
-    elif args.cmd == "cache-clean":
+    elif cmd == "cache-clean":
         cmd_cache_clean(temp_root_override=args.temp_root)
-    elif args.cmd == "cache-migrate":
+    elif cmd == "cache-migrate":
         cmd_cache_migrate(
             clean_existing_junction=args.clean,
             keep_spcb=args.keep_spcb,
             temp_root_override=args.temp_root,
         )
-    elif args.cmd == "cache-restore":
+    elif cmd == "cache-restore":
         cmd_cache_restore(temp_root_override=args.temp_root)
 
 

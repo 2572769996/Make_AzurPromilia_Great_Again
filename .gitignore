@@ -1,6 +1,8 @@
-# Local runtime state, backups, caches and Python bytecode
+# Local runtime state, backups, caches, benchmarks and Python bytecode
 **/backup/
+**/benchmarks/
 **/ShaderCache_Manjuu/
+**/AzurOptMod_ShaderCache/
 **/state.json
 **/.operation.lock
 **/.txn.json

@@ -10,9 +10,13 @@ if not defined PY_CMD (
     pause
     exit /b 9009
 )
-%PY_CMD% "%~dp0mod_tool.py" verify
+%PY_CMD% "%~dp0mod_tool.py" restore %*
 set "EXIT_CODE=%ERRORLEVEL%"
 echo.
-if not "%EXIT_CODE%"=="0" echo [提示] 日志核验未完全通过（退出码: %EXIT_CODE%）。
+if "%EXIT_CODE%"=="0" (
+    echo [完成] 已无损还原为原版游戏文件。
+) else (
+    echo [提示] 还原未完成（退出码: %EXIT_CODE%），请查看上方提示。
+)
 pause
 exit /b %EXIT_CODE%

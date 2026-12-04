@@ -10,9 +10,13 @@ if not defined PY_CMD (
     pause
     exit /b 9009
 )
-%PY_CMD% "%~dp0mod_tool.py" cache-restore
+%PY_CMD% "%~dp0mod_tool.py" apply --profile mimalloc %*
 set "EXIT_CODE=%ERRORLEVEL%"
 echo.
-if not "%EXIT_CODE%"=="0" echo [提示] 操作未完成（退出码: %EXIT_CODE%）。
+if "%EXIT_CODE%"=="0" (
+    echo [完成] 已启用 Mimalloc 极速档。请照常从官方启动器启动游戏即可生效。
+) else (
+    echo [提示] 操作未完成（退出码: %EXIT_CODE%），请查看上方提示。
+)
 pause
 exit /b %EXIT_CODE%

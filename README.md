@@ -1,62 +1,69 @@
 # Make AzurPromilia Great Again (AzurOptMod)
 
-《蓝色星原：旅谣》PC 客户端本地引擎参数优化与临时目录着色器缓存治理工具（支持一键安装、日志生效核验与 SHA-256 无损还原）。
+《蓝色星原：旅谣》PC 客户端本地引擎参数优化、临时目录着色器缓存治理与硬件性能诊断工具箱（支持**任意目录解压 + Windows 注册表自动定位游戏**、一键开关、日志生效核验与 SHA-256 无损还原）。
 
-> **免责声明**：本工具的引擎优化模块会修改游戏本地 `AzurPromilia_Data/boot.config` 与 `AzurPromilia_Data/globalgamemanagers`（不注入进程、不修改游戏逻辑代码或内存）；着色器缓存治理模块仅操作用户 `%TEMP%` 临时目录。修改本地配置文件仍存在被官方启动器完整性校验还原或触发风控的可能，请自行评估风险后使用。
+> **免责声明**：本工具的引擎优化模块仅修改游戏本地 `AzurPromilia_Data/boot.config` 与 `AzurPromilia_Data/globalgamemanagers`（不注入进程、不修改游戏逻辑代码或内存，完全兼容从官方启动器正常启动）；着色器缓存治理模块仅操作用户 `%TEMP%` 临时目录；硬件监控模块仅做旁路只读采集。修改本地配置文件仍存在被官方启动器完整性校验还原或触发风控的可能，请自行评估风险后使用。
+
+---
+
+## 实机同路线对比效果（RTX 5070 Ti / 16 线程 / 48 GiB RAM）
+
+| 档位（同大世界路线，已剔除菜单页） | 大世界均帧 FPS | GPU 核心占用（均 / P95） | 游戏进程 CPU 均值 | 物理内存 RSS 峰值 | GPU 总显存峰值 | 底层分配器失败 / 溢出 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 原版 `stock` | `89.3 – 94.3 FPS` | `44.7% – 46.6%` (`61%`) | `17.9% – 18.6%` | `4.80 GiB` | `11.0 GiB` | Bucket 失败 **672–682 万次** / TempMain 溢出 **113 次** |
+| `fps_max`（`dynamic` 256 桶 + 32 MB Temp） | `106.3 FPS` (`+15.8%`) | `52.5%` (`73%`) | `20.4%` | `5.19 GiB` | `11.0 GiB` | **全部清零** |
+| **`mimalloc` 极速档（推荐）** | **`122.3 FPS` (`+29.7% – +33.2%`)** | **`61.1%` (`83%`)** | **`21.3%`** | **`5.48 GiB`** | **`11.0 GiB`** | **全部清零（`purged=0` / `heap waits=0`）** |
+
+> 同步收益：进大世界加载耗时 `-753 ms`（`-8.7%`），`UnloadUnusedAssets` 峰值停顿 `-21.4 ms`（`-17.6%`），游戏净显存增量几乎为零（`+9 MiB`）。
 
 ---
 
 ## 核心功能
 
-1. **Unity 引擎底层内存分配器重构（`boot.config`）**
-   - 针对原版大世界游玩 2–3 分钟内 `[ALLOC_BUCKET]` 80 块顶满、触发数百万至上千万次小对象分配失败以及 `ALLOC_CACHEOBJECTS_MAIN` / `ALLOC_DEFAULT_MAIN` 频繁拆块溢出的问题：
-   - **Mimalloc 极速档（推荐）**：启用引擎内置的 Microsoft 无锁 `mimalloc` 主分配器（`memorysetup-main-allocator=mimalloc` + `disable-bucket-allocator=1` + `arena-eager-commit=1` + `purge-delay=-1` + `purge-decommits=0`，彻底消除高频 `MEM_DECOMMIT` 页面回收与缺页中断抖动），并全面扩容 `main/thread/cache/gfx-main` 块至 `64 MB`、`gfx-thread` 至 `32 MB`、`temp-main/job-temp` 至 `16 MB`、`typetree/job-temp-bg` 至 `8 MB`、`preload` 至 `4 MB`。
-   - **均衡/帧率/视距档**：将 `memorysetup-bucket-allocator-block-count` 从 `80` 扩至 `256` 并同步全分配器扩容。
+1. **任意目录解压 + Windows 注册表自动定位游戏**
+   - 无需手动寻找游戏路径或复制文件夹，解压到桌面或任意位置即可使用（同时 100% 兼容直接放进 `AzurPromilia_Game/` 目录）。
+   - 解析顺序：`--game-dir` / `AZUR_GAME_DIR` → 脚本邻近目录 → Windows 注册表卸载项（`Uninstall\AzurPromilia_*`）→ Windows 执行记录（`MuiCache` / `AppCompatFlags` / `UserGpuPreferences`）。
+   - 若工具放在 C 盘桌面等外部目录，执行 C 盘着色器缓存迁移时会自动把目标放到游戏所在盘的 `AzurPromilia_Game\AzurOptMod_ShaderCache`。
+
+2. **Unity 引擎底层内存分配器重构（`boot.config`）**
+   - **Mimalloc 极速档（推荐）**：启用引擎内置 Microsoft 无锁 `mimalloc` 主分配器（`memorysetup-main-allocator=mimalloc` + `disable-bucket-allocator=1` + `arena-eager-commit=1` + `purge-delay=-1` + `purge-decommits=0`，彻底消除高频 `MEM_DECOMMIT` 页面回收与缺页中断抖动）。
+   - **全分配器块扩容**：`bucket-allocator-block-count: 80 -> 256`，`main/thread/cache/gfx-main` 统一扩至 `64 MB`，`gfx-thread` 与 `temp-main` 扩至 **`32 MB`**（覆盖重负载 `31.9 MB` 峰值，彻底清零主线程临时区溢出），`job-temp` `16 MB`、`typetree/job-temp-bg` `8 MB`、`preload` `4 MB`。
    - 收紧增量 GC 时间片 `gc-max-time-slice: 3 -> 2`，关闭运行时变体录制 `manjuu-enable-shader-variant-recording: 1 -> 0`。
-   - **稳定性说明**：刻意将 `d3d11-runtime-async-shader` 保持为原版 `0`（及原版 9 项同步前缀与 `5.0 ms` 预算）。经实测与 CrashDump 反汇编定位，开启引擎内建的 15 线程 D3D11 异步编译会在新建 `.spcb` 时触发多线程文件写/读竞态，并在 `UnityPlayer.dll+0x6937e1` 引发 `0xC0000005` 空指针闪退。
+   - **零闪退护栏**：刻意保持 `d3d11-runtime-async-shader=0`（及原版 9 项同步前缀），规避引擎 15 线程异步 PSO 在新建 `.spcb` 时的多线程写/读竞态及 `UnityPlayer.dll+0x6937e1` 空指针崩溃（`0xC0000005`）；保持 `manjuu-enable-shader-memory-optimization=1`。
 
-2. **贴图流送与异步上传管线优化（`globalgamemanagers`）**
-   - 仅精确修改 `QualitySettings`（ClassID 47）内已校验的二进制字段，文件总字节长度零变化。
-   - 全相机 Mip 预加载（`streamingMipmapsAddAllCameras: Ultra 0 -> 1`）、扩大贴图预算（`3500 -> 8192 / 10240 MiB`）、扩大异步上传缓冲与时间片（`2 ms / 16 MB -> 6 ms / 64 MB` 或 `8 ms / 128 MB`）、降低每帧流送遍历上限（`3000 -> 512 / 384 / 768`）、强制各向异性过滤、开启 `terrainQualityOverrides=255` 并拉长标准地形树木公告板过渡。
+3. **贴图流送与异步上传管线优化（`globalgamemanagers`）**
+   - 仅精确修改 `QualitySettings`（ClassID 47）字段，文件总字节长度零变化：开启全相机 Mip 预加载、贴图预算 `8–10 GiB`、异步上传 `6–8 ms / 64–128 MB`、每帧流送渲染器上限降为 `512 / 384 / 768`、强制各向异性过滤及标准地形过渡柔化。
 
-3. **临时目录着色器缓存膨胀治理（NTFS 目录联接）**
-   - 针对游戏每次启动往 `%TEMP%\manjuu\AzurPromilia\ShaderProgramCodeCache` 重复写入 `.spcb` 且不自动清理的问题，提供一键清理与 NTFS 目录联接（Junction）迁移至游戏目录，以及无损迁回常规文件的还原脚本。
+4. **临时目录着色器缓存治理（NTFS 目录联接）**
+   - 一键查看占用、通过 NTFS 目录联接将 `%TEMP%\manjuu` 迁至游戏所在盘、仅清理堆积的 `.spcb` 文件，以及无损迁回非 `.spcb` 常规文件的还原功能。
 
-4. **日志生效核验与 `-nolog` 免日志启动**
-   - `检验日志生效情况.bat` 自动核对 `Player.log` 时间戳、主分配器、Async PSO 状态及退出内存统计，并输出结构化结论（退出码 `0=MATCH`、`1=MISMATCH`、`2=STALE/EMPTY/INCOMPLETE`）。
-   - `免日志启动游戏.bat` 使用 Unity 原生 `-nolog` 参数跳过运行时全量堆栈写盘。
+5. **内置 CPU / 内存 / GPU / 显存监控与后台抢核进程归因（`perf_monitor.py`）**
+   - 通过原生 `nvml.dll`（~2.5 ms/次）+ `NtQuerySystemInformation`（无需管理员权限即可读取杀毒/系统/启动器等全进程 CPU 占比）以 2 Hz 旁路采样，自动对齐 `MJLog` 纯大世界窗口与 `Player.log` 帧率/分配器数据，输出 A/B 对比表与 4 联趋势曲线图。
 
 ---
 
-## 快速使用（需要 Windows 10/11 + Python 3.10+）
+## 快速使用（Windows 10/11 + Python 3.10+）
 
-1. 前往 [Releases](https://github.com/wakin721/Make_AzurPromilia_Great_Again/releases) 下载 `AzurOptMod-v0.0.2.zip`（或克隆本仓库）。
-2. 将 `AzurOptMod` 整个文件夹解压到游戏根目录 `AzurPromilia_Game\` 下，使其与 `AzurPromilia.exe`、`AzurPromilia_Data` 同级：
+1. 前往 [Releases](https://github.com/wakin721/Make_AzurPromilia_Great_Again/releases) 下载 **`AzurOptMod-v0.0.3.zip`**。
+2. 将 `AzurOptMod` 文件夹解压到**桌面或任意目录**（无需放进游戏目录）：
    ```text
-   AzurPromilia_Game/
-   ├── AzurPromilia.exe
-   ├── AzurPromilia_Data/
-   └── AzurOptMod/
-       ├── mod_tool.py
-       ├── 安装优化Mod_Mimalloc极速档.bat
-       ├── 安装优化Mod.bat
-       ├── 卸载并还原原版.bat
-       └── ...
+   AzurOptMod/
+   ├── 一键开启优化(Mimalloc极速档).bat
+   ├── 一键卸载并还原原版.bat
+   ├── AzurOptMod工具箱.bat
+   ├── mod_tool.py
+   ├── perf_monitor.py
+   └── README.txt
    ```
-3. 先退出游戏，按需双击对应 `.bat` 脚本：
+3. 先退出游戏，按需双击精简后的 **3 个入口**（日常游玩照常从官方启动器启动游戏）：
 
 | 脚本 | 作用 |
 | --- | --- |
-| `安装优化Mod_Mimalloc极速档.bat` | 应用 `mimalloc` 极速档（推荐） |
-| `安装优化Mod.bat` | 应用 `balanced` 均衡优化档 |
-| `安装优化Mod_帧率优先.bat` | 应用 `fps_max` 帧率优先档 |
-| `安装优化Mod_极致视距.bat` | 应用 `max_distance` 极致视距档（适合 16 GB 显存） |
-| `卸载并还原原版.bat` | 按 SHA-256 事务性无损还原原版文件 |
-| `检验日志生效情况.bat` | 常规启动并退出游戏一次后，核验优化是否真实生效 |
-| `免日志启动游戏.bat` | 以 `-nolog` 启动游戏（跳过 `Player.log` 写盘） |
-| `清理并迁移C盘着色器缓存.bat` | 通过 NTFS 联接迁移 `%TEMP%\manjuu` 至游戏目录 |
-| `仅清理着色器缓存.bat` | 清理 `ShaderProgramCodeCache` 内堆积的 `.spcb`（保留联接） |
-| `还原C盘缓存位置.bat` | 解除联接并将非 `.spcb` 常规文件迁回原临时目录 |
+| `一键开启优化(Mimalloc极速档).bat` | 自动通过注册表定位游戏并开启实测最强的 `mimalloc` 极速档（推荐） |
+| `一键卸载并还原原版.bat` | 自动定位游戏并按 SHA-256 事务性无损还原原版文件 |
+| `AzurOptMod工具箱.bat` | 打开统一中文交互菜单，覆盖全部预设切换、日志生效检验 (`verify`)、C 盘着色器缓存迁移/清理/还原、硬件性能监控与 A/B 对比图、游戏更新重建基线及手动切换游戏目录 |
+
+> 可选依赖（仅工具箱内「性能监控采集 / 对比图表」功能需要）：`pip install psutil matplotlib`。核心 Mod 安装、还原、日志核验与缓存治理均为 **Python 标准库零依赖**。
 
 ---
 
@@ -64,7 +71,8 @@
 
 | 参数 | 原版 | `balanced` / `mimalloc` | `fps_max` | `max_distance` |
 | --- | --- | --- | --- | --- |
-| 主分配器 | `dynamic` (80 桶块) | `dynamic` (256) / `mimalloc` | `dynamic` (256) | `dynamic` (256) |
+| 主分配器 | `dynamic` (80 桶块) | `dynamic` (256) / `mimalloc` (禁回收) | `dynamic` (256) | `dynamic` (256) |
+| `memorysetup-temp-allocator-size-main` | `4 MB` | **`32 MB`** | **`32 MB`** | **`32 MB`** |
 | `streamingMipmapsAddAllCameras` | `0 / 1` | `1 / 1` | `1 / 1` | `1 / 1` |
 | `streamingMipmapsMemoryBudget` (MiB) | `3500 / 2048` | `8192 / 6144` | `8192 / 6144` | `10240 / 6144` |
 | `streamingMipmapsRenderersPerFrame` | `3000 / 100` | `512 / 384` | `384 / 256` | `768 / 512` |
@@ -80,23 +88,18 @@
 
 ---
 
-## 安全与防误操作设计
+## 安全守卫与命令行参考
 
-- **游戏更新防覆盖守卫**：写入或还原前都会核对两份现场文件的 SHA-256 与 `build-guid`；若客户端已更新，工具会中止写入防止旧备份覆写新版文件（确认新版为原版后可使用 `python mod_tool.py apply --profile mimalloc --refresh-backup` 归档旧备份并建立新基线）。
-- **严格二进制结构校验**：完整解析 Unity 2022.3 SerializedFile 文件头长度、ClassID 47 对象区间与原版字段编码字节，拦截截断与异常输入。
-- **两文件事务回滚与并发互斥**：采用 `.operation.lock` 互斥锁、同卷暂存 `fsync` + `os.replace` 替换，以及 `.txn.json` 崩溃自动回滚。
-- **只读备份与防穿越联接治理**：原版备份自动设为 Windows 只读属性；缓存清理严格限定在 `AzurPromilia\ShaderProgramCodeCache` 内，拒绝穿越任何外部或嵌套重解析点，迁移失败自动回滚保留原目录。
-
-## 命令行参考
+- **安全守卫**：只读 SHA-256 原版备份、游戏更新防覆盖守卫（支持 `--refresh-backup` 归档旧基线）、严格 Unity 2022.3 SerializedFile 结构校验、两文件事务回滚（含目标目录记录）与进程互斥锁、不穿越外部/嵌套重解析点。
 
 ```powershell
+python AzurOptMod\mod_tool.py menu
+python AzurOptMod\mod_tool.py locate
 python AzurOptMod\mod_tool.py status
-python AzurOptMod\mod_tool.py apply --profile mimalloc
-python AzurOptMod\mod_tool.py apply --profile balanced --refresh-backup
+python AzurOptMod\mod_tool.py apply --profile mimalloc [--game-dir "D:\Games\AzurPromilia\AzurPromilia_Game"]
+python AzurOptMod\mod_tool.py apply --profile mimalloc --refresh-backup
 python AzurOptMod\mod_tool.py restore
 python AzurOptMod\mod_tool.py verify
-python AzurOptMod\mod_tool.py cache-status
-python AzurOptMod\mod_tool.py cache-migrate
-python AzurOptMod\mod_tool.py cache-clean
-python AzurOptMod\mod_tool.py cache-restore
+python AzurOptMod\mod_tool.py cache-status | cache-migrate | cache-clean | cache-restore
+python AzurOptMod\perf_monitor.py record | list | compare
 ```

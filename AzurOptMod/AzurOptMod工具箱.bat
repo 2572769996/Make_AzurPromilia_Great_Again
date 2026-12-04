@@ -10,9 +10,11 @@ if not defined PY_CMD (
     pause
     exit /b 9009
 )
-%PY_CMD% "%~dp0mod_tool.py" cache-migrate
+%PY_CMD% "%~dp0mod_tool.py" menu %*
 set "EXIT_CODE=%ERRORLEVEL%"
-echo.
-if not "%EXIT_CODE%"=="0" echo [提示] 操作未完成（退出码: %EXIT_CODE%）。
-pause
+if not "%EXIT_CODE%"=="0" (
+    echo.
+    echo [提示] 工具箱异常退出（退出码: %EXIT_CODE%）。
+    pause
+)
 exit /b %EXIT_CODE%
