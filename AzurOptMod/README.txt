@@ -23,8 +23,8 @@ AzurOptMod v0.0.3 — 蓝色星原：旅谣 本地性能优化与硬件诊断工
        * 4 套优化预设（mimalloc / balanced / fps_max / max_distance）
        * 检验 Player.log 优化生效情况 (verify)
        * C盘着色器缓存治理（查看占用 / NTFS 目录联接迁至游戏盘 / 仅清理 .spcb / 还原）
-       * 硬件性能监控采集（CPU / 内存 / GPU / 显存 + 后台抢核进程归因，需 psutil）
-       * 生成 A/B 硬件对比报告与 4 联趋势曲线图（需 matplotlib）
+       * 硬件性能监控采集（CPU / 内存 / GPU / 显存 + RTSS/ETW 逐帧 1% Low / 0.1% Low + 后台抢核进程归因，需 psutil）
+       * 生成 A/B 硬件对比报告与进图时间轴对齐（t=0s）的 4 联趋势曲线图（需 matplotlib）
        * 客户端更新后重建基线 (--refresh-backup) / 手动切换游戏目录
 
 二、核心优化范围（文件字节长度零变化，首次自动创建只读原版备份至 backup\）
@@ -36,7 +36,7 @@ AzurOptMod v0.0.3 — 蓝色星原：旅谣 本地性能优化与硬件诊断工
    - gc-max-time-slice: 3 -> 2（更细粒度增量 GC 切片）
    - memorysetup-bucket-allocator-block-count: 80 -> 256（原版跑图 1–2 分钟失败数百万次 -> 0 次）
    - 全分配器块扩容：main/thread/cache/gfx-main=64 MB、gfx-thread=32 MB、temp-main=32 MB（覆盖重负载 31.9 MB 峰值）、job-temp=16 MB、typetree/job-temp-bg=8 MB、preload=4 MB
-   - [mimalloc 档额外] memorysetup-main-allocator=mimalloc + disable-bucket-allocator=1 + arena-eager-commit=1 + purge-delay=-1 + purge-decommits=0（禁用高频 decommit 页面回收；同路线实测较原版平均 FPS 提升约 +28 FPS / +30%，GPU 核心利用率由 46.6% 提升至 61.1%）
+   - [mimalloc 档额外] memorysetup-main-allocator=mimalloc + disable-bucket-allocator=1 + arena-eager-commit=1 + purge-delay=-1 + purge-decommits=0（禁用高频 decommit 页面回收；同路线实测较原版大世界均帧提升 +27.5 FPS / +23.1% [119.1 -> 146.6 FPS]，稳态 1% Low 由 52.3 提至 61.4 FPS，GPU 核心利用率由 57.9% 提升至 72.6%，高后台并发场景优势最高达 +30%）
 
 2. AzurPromilia_Data\globalgamemanagers（仅改 QualitySettings ClassID 47）
    - 全相机 Mip 预加载（streamingMipmapsAddAllCameras: 0 -> 1）
